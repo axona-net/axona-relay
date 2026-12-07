@@ -66,7 +66,17 @@ export function buildHealthDump(h, extra = null) {
   // and a reader that throws there would lose the role data as well.
   const cap = h?.admission?.capacity ?? null;
 
+  // 0.208.0: the bridge return's counters (kernel 4.163.0 bridgeReturnStatus()),
+  // handed in by the caller; null on an older kernel or when it is off.
+  const br = (extra && extra.bridgeReturn && typeof extra.bridgeReturn === 'object') ? extra.bridgeReturn : null;
+  const bridgeReturn = br ? {
+    armed: br.armed === true, running: br.running === true, fillCap: br.fillCap ?? null, periodMs: br.periodMs ?? null,
+    sessions: br.stats?.sessions ?? null, skippedOverlap: br.stats?.skippedOverlap ?? null,
+    outcomes: br.stats?.outcomes ?? null, cooling: Array.isArray(br.plan?.cooling) ? br.plan.cooling.length : null,
+  } : null;
+
   return {
+    bridgeReturn,
     peers: Array.isArray(h?.peers) ? h.peers.length : (h?.synaptomeSize ?? null),
     synaptome: h?.synaptomeSize ?? null,
     // TWO POOLS (0.159.0): the kernel's degree report — armed, profile, M, I,

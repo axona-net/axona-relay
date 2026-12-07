@@ -103,14 +103,28 @@ export class AttemptGuard {
   }
   /** 4.127.0: an offer toward `id` was DELIVERED (or it bound): the path is
    *  known good, the backoff resets. An entry with nothing else pending is dropped. */
-  pathDelivered(id) {
+  pathDelivered(id, t = Date.now()) {
     const key = identitySuffix(id);
     if (key === null) return false;
     const s = this._state.get(key);
     if (!s) return false;
     s.noPath = 0; s.pathUntil = 0;
-    if (s.attempts === 0 && !s.expired && !s.inflight) this._state.delete(key);
+    // 4.162.0 (Orion DRB-3): an entry still holding a not-before time is kept.
+    // A reject's retryAfterMs can land before the routed send that carried the
+    // offer settles; dropping the entry here erased that hold.
+    if (s.attempts === 0 && !s.expired && !s.inflight && t >= s.nextAt) this._state.delete(key);
     return true;
+  }
+  /** 4.161.0 (Connection-Headroom v0.6 item 2a): the far end asked us not to
+   *  dial `id` again for `ms` (an sdp-reject's retryAfterMs). A passive
+   *  not-before time: no attempt counted, no timer; allow() refuses until it
+   *  passes. Returns the not-before time. */
+  notBefore(id, ms, t = Date.now()) {
+    const key = identitySuffix(id);
+    if (key === null || !Number.isFinite(ms) || ms <= 0) return 0;
+    const s = this._s(key);
+    s.nextAt = Math.max(s.nextAt, t + ms);
+    return s.nextAt;
   }
   noPathOf(id) { return this._state.get(identitySuffix(id))?.noPath ?? 0; }
   pathUntilOf(id) { return this._state.get(identitySuffix(id))?.pathUntil ?? 0; }
@@ -172,13 +186,13 @@ export class AttemptGuard {
    *  ineligible). Nothing was issued, so nothing is counted; the identity is
    *  simply no longer in flight. Stale or absent tokens are ignored as in
    *  `end`. Returns true when it acted. */
-  release(id, k = undefined) {
+  release(id, k = undefined, t = Date.now()) {
     const key = identitySuffix(id);
     if (key === null) return false;
     const s = this._state.get(key);
     if (!s || !s.inflight || (k !== undefined && k !== s.k)) { this.ignoredEnds++; return false; }
     s.inflight = false; s.k = 0; this.released = (this.released ?? 0) + 1;
-    if (s.attempts === 0 && !s.expired && s.noPath === 0) this._state.delete(key);   // 4.127.0: a path backoff keeps the entry
+    if (s.attempts === 0 && !s.expired && s.noPath === 0 && t >= s.nextAt) this._state.delete(key);   // 4.127.0: a path backoff keeps the entry
     return true;
   }
 

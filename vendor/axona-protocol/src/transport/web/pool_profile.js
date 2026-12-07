@@ -14,6 +14,10 @@
 //   hostBudget  sockets the host declares for this process, or null
 //   doorSockets sockets the launcher reserves OUTSIDE the mesh pools
 //               (a bridge's door), charged against hostBudget only
+//   iTarget     (4.161.0, Connection-Headroom v0.6) the class-I TARGET below
+//               I: an inbound reservation that is not a door reservation is
+//               refused 'target-I' at it; the slots between iTarget and I are
+//               the door reserve. null = no target (every pre-4.161 profile).
 //
 // WHAT IT IS NOT. Not a default. A node constructed without a profile is
 // NOT ARMED: the ledger keeps its direction-only predicate, the kernel reads
@@ -65,6 +69,7 @@ function int(field, v, { min = 0, required = false } = {}) {
  * @param {number} [opts.promoteMs] default 30 000; ≥ 0
  * @param {number|null} [opts.hostBudget] if given, must be ≥ H + doorSockets
  * @param {number} [opts.doorSockets] default 0
+ * @param {number|null} [opts.iTarget] default null (no target); 0 ≤ iTarget ≤ I
  */
 export function makePoolProfile(opts) {
   if (!opts || typeof opts !== 'object') throw new PoolProfileError('profile', 'must be an object');
@@ -77,18 +82,32 @@ export function makePoolProfile(opts) {
   const promoteMs  = int('promoteMs',  opts.promoteMs,  { min: 0 }) ?? DEFAULT_PROMOTE_MS;
   const doorSockets = int('doorSockets', opts.doorSockets, { min: 0 }) ?? 0;
   const hostBudget  = int('hostBudget', opts.hostBudget, { min: 1 });
+  const iTarget     = int('iTarget', opts.iTarget, { min: 0 });
 
   if (M + I > H) throw new PoolProfileError('H', `M + I = ${M + I} exceeds H = ${H} (no borrowing, no 101st allocation)`);
   if (pPending > M) throw new PoolProfileError('pPending', `${pPending} exceeds M = ${M}`);
   if (cInbound > I) throw new PoolProfileError('cInbound', `${cInbound} exceeds I = ${I}`);
   if (serveFloor > M) throw new PoolProfileError('serveFloor', `${serveFloor} exceeds M = ${M}`);
+  if (iTarget !== null && iTarget > I) throw new PoolProfileError('iTarget', `${iTarget} exceeds I = ${I}`);
   if (hostBudget !== null && hostBudget < H + doorSockets) {
     throw new PoolProfileError('hostBudget', `${hostBudget} is below H + doorSockets = ${H + doorSockets}`);
   }
-  return Object.freeze({ armed: true, M, I, H, pPending, cInbound, serveFloor, promoteMs, hostBudget, doorSockets });
+  return Object.freeze({ armed: true, M, I, H, pPending, cInbound, serveFloor, promoteMs, hostBudget, doorSockets, iTarget });
 }
 
 /** True for an object makePoolProfile produced (or one shaped like it). */
+/**
+ * The door-reserve target for a class-I pool of size `I` and a reserve
+ * FRACTION `r` (David 2026-12-02: 0.2): I − max(1, ceil(I × r)), floored at 0.
+ * r ≤ 0 or not finite → null (no target).
+ */
+export function doorReserveTarget(I, r) {
+  if (!Number.isInteger(I) || I <= 0) return null;
+  const f = Number(r);
+  if (!Number.isFinite(f) || f <= 0) return null;
+  return Math.max(0, I - Math.max(1, Math.ceil(I * Math.min(1, f))));
+}
+
 export function isPoolProfile(p) {
   return !!p && typeof p === 'object' && p.armed === true
     && Number.isInteger(p.M) && Number.isInteger(p.I) && Number.isInteger(p.H);

@@ -44,6 +44,7 @@ import { Subscription }   from './Subscription.js';
 import { clz264, toHex, fromHex, isHexId, extractS2Prefix, asId, BAD_ID_CODE } from '../utils/hexid.js';
 import { buildPresenceRecord, verifyPresenceRecord } from './presence.js';
 import { AttemptGuard, DeficitBackoff, identitySuffix } from './attemptGuard.js';
+import { BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, BridgeReturnPlan, RecentAttempts, chooseExploratory, ReturnStats } from '../bridgeReturn.js';
 import { resolveTopic, deriveTopicId, deriveTopicIdBig } from '../pubsub/post.js';
 
 /**
@@ -254,7 +255,7 @@ export class AxonaPeer extends DHT {
    *        signed publishes (the default).  Apps that only call
    *        `peer.pub(topic, message, { sign: false })` can omit it.
    */
-  constructor({ engine = null, domain = null, node, axonaManager = null, nodeIdentity = null, transport = null, persist = null, maxPublishBytes = null, synaptomeMaintain = null, admissionGate = null, presence = null, attemptGuard = null, rootReplicas = null, frameRegistry = false, mergeCapable = null, directMessageTypes = undefined, enforceDirectMessageTypes = false, bootstrapSample = true }) {
+  constructor({ engine = null, domain = null, node, axonaManager = null, nodeIdentity = null, transport = null, persist = null, maxPublishBytes = null, synaptomeMaintain = null, admissionGate = null, presence = null, attemptGuard = null, rootReplicas = null, frameRegistry = false, mergeCapable = null, directMessageTypes = undefined, enforceDirectMessageTypes = false, bootstrapSample = true, bridgeReturn = null }) {
     super();
     if (!node) throw new Error('AxonaPeer: node is required');
     // Singleton-root replication fan-out (kernel v4.9.2). null → kernel default (2).
@@ -347,6 +348,47 @@ export class AxonaPeer extends DHT {
     this._bootSampleOn = bootstrapSample !== false;
     /** bigint → { at, tries } — the ids of the newest offer not yet dialed. */
     this._bootSample = new Map();
+
+    // ── 4.163.0: THE PERIODIC BRIDGE RETURN (axona-docs Bridge-Return v0.4,
+    // item 5). A mesh that splits in two reports health in each half, so
+    // nothing looks outside. Armed, this peer goes back to a bridge on a
+    // fixed period with one stable phase, whatever its peer count, takes
+    // that bridge's sample and tries ONE name from it. Opt-in by option: a
+    // relay arms it with its operator's seeds; a tab never does (5.1).
+    //   seeds           ws(s) addresses the timer may dial (David 2026-12-07:
+    //                   seeds only for the first run; no directory entry)
+    //   firstBridgeUrl  the bridge this node entered through; picked only as
+    //                   the fallback or when it is the only seed
+    //   periodMs, sessionMs, trialBindMs, reserve — see BRIDGE_RETURN_DEFAULTS
+    //   decide          async ({ cand, bridgeId }) => 'promote' | 'release';
+    //                   the reach trial, asked ONLY when keeping the candidate
+    //                   would retire an incumbent. A candidate that fits a free
+    //                   slot is kept without it; with no free slot and no
+    //                   `decide` it is released (5.6).
+    //   now, rnd, phaseMs — injected by fences
+    this._brCfg = (bridgeReturn && typeof bridgeReturn === 'object') ? {
+      periodMs:    bridgeReturn.periodMs    ?? BRIDGE_RETURN_DEFAULTS.periodMs,
+      sessionMs:   bridgeReturn.sessionMs   ?? BRIDGE_RETURN_DEFAULTS.sessionMs,
+      trialBindMs: bridgeReturn.trialBindMs ?? 30_000,
+      reserve:     bridgeReturn.reserve     ?? 2,
+      decide:      typeof bridgeReturn.decide === 'function' ? bridgeReturn.decide : null,
+      now:         typeof bridgeReturn.now === 'function' ? bridgeReturn.now : () => Date.now(),
+      rnd:         typeof bridgeReturn.rnd === 'function' ? bridgeReturn.rnd : Math.random,
+      phaseMs:     Number.isSafeInteger(bridgeReturn.phaseMs) ? bridgeReturn.phaseMs : null,
+    } : null;
+    if (this._brCfg) {
+      const c = this._brCfg;
+      for (const k of ['periodMs', 'sessionMs', 'trialBindMs']) if (!(Number.isSafeInteger(c[k]) && c[k] > 0)) throw new TypeError(`AxonaPeer: bridgeReturn.${k} must be a positive integer`);
+      if (!(Number.isSafeInteger(c.reserve) && c.reserve >= 0 && c.reserve <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.reserve must be an integer in 0..8');
+    }
+    /** Seeds are validated here: a seed that is not an address refuses construction. */
+    this._brPlan = this._brCfg ? new BridgeReturnPlan({ seeds: bridgeReturn.seeds ?? [], firstBridgeUrl: bridgeReturn.firstBridgeUrl ?? null, periodMs: this._brCfg.periodMs }) : null;
+    this._brRecent = this._brCfg ? new RecentAttempts() : null;
+    this._brStats  = this._brCfg ? new ReturnStats() : null;
+    this._brTrial = null; this._brRunning = false; this._brTimer = null; this._brStopped = false;
+    this._brOrigin = null; this._brPhase = null;
+    /** candidate hex → { via: bigint, exp } — the bridge that named it carries the offer (v0.1 item 3, this one case). */
+    this._brVia = new Map();
     this._bootSampleDraining = false;
     this._bootSampleStats = { offers: 0, offered: 0, kept: 0, dialed: 0, bound: 0, failed: 0, expired: 0, skipped: 0 };
     this._fillStats = { ticks: 0, nominated: 0, nominateRefusedFull: 0, nominateIneligible: 0, dialed: 0, dialDeferred: 0, directoryRequests: 0, directoryUnavailable: 0 };
@@ -532,7 +574,10 @@ export class AxonaPeer extends DHT {
     this._domain = domain ?? engine;
     // P3 (MPSH-1): with the flag on, the guard's exhaustion ends at its refill
     // window (the mark table's R_refill rule), not at process death.
-    if (this._attemptGuard && this._domain?.NO_PATH_DEFER === true) this._attemptGuard.expiryRefill = true;
+    // 4.162.0: ALWAYS. It was tied to NO_PATH_DEFER, which the bridges do not
+    // carry: an exhausted identity was never dialed again for the life of the
+    // process, and a cache of them stopped both production bridges' fills.
+    if (this._attemptGuard) this._attemptGuard.expiryRefill = true;
     this._node   = node;
     this._axonaManager = axonaManager;
     // The NODE identity — the connection/transport keypair (its pubkey forms the
@@ -854,12 +899,30 @@ export class AxonaPeer extends DHT {
           // G5: a CAPACITY REJECT from the far end is a deferral, not a
           // failure of the identity: the token is RELEASED (no attempt
           // counted, no mark advanced) and the candidate stays eligible.
+          // 4.162.0: 'not-sent' — the transport had no path for the offer, so
+          // nothing reached the far node. Like a capacity reject it is NOT a
+          // failure of the identity: the token is released and no attempt is
+          // counted. The guard's PATH backoff (30 s doubling to 10 min, reset
+          // by a delivered offer or a bind) spaces the retries, so a node with
+          // no signalling path neither exhausts its candidates nor hammers.
+          if (reason === 'not-sent' && !open) {
+            this._poolStats.notSentDeferred = (this._poolStats.notSentDeferred ?? 0) + 1;
+            try { this._attemptGuard?.release?.(peerBig); } catch { /* bookkeeping only */ }
+            let coolMs = 0;
+            try { coolMs = this._attemptGuard?.deferPath?.(peerBig) ?? 0; } catch { coolMs = 0; }
+            this._emitLog?.('info', 'negotiation-not-sent-deferred', { peer: toHex(peerBig), coolMs });
+            return;
+          }
           if (reason === 'rejected' && !open) {
             let rej = null;
             try { rej = transport.lastRejectFor?.(peerBig) ?? null; } catch { rej = null; }
             this._poolStats.rejectsDeferred++;
             try { this._attemptGuard?.release?.(peerBig); } catch { /* bookkeeping only */ }
-            this._emitLog?.('info', 'negotiation-rejected-deferred', { peer: toHex(peerBig), reason: rej?.reason ?? null });
+            // 4.161.0: the far end's retryAfterMs becomes a passive not-before
+            // time in the dial guard. With the guard disabled it is ignored:
+            // no other owner records it and no timer is started.
+            if (Number.isFinite(rej?.retryAfterMs)) { try { this._attemptGuard?.notBefore?.(peerBig, rej.retryAfterMs); } catch { /* bookkeeping only */ } }
+            this._emitLog?.('info', 'negotiation-rejected-deferred', { peer: toHex(peerBig), reason: rej?.reason ?? null, retryAfterMs: rej?.retryAfterMs ?? null });
             return;
           }
           let ended = true;
@@ -933,6 +996,9 @@ export class AxonaPeer extends DHT {
       }, this._maintainCfg.intervalMs);
       if (this._maintainTimer && typeof this._maintainTimer.unref === 'function') this._maintainTimer.unref();
     }
+    // 4.163.0: the periodic bridge return (no-op unless armed by option).
+    this._brStopped = false;
+    this._brSchedule();
   }
 
   /**
@@ -1395,9 +1461,12 @@ export class AxonaPeer extends DHT {
         originId: typeof originId === 'string' ? originId : null,
       });
 
-      if (result === 'consumed') {
+      // A handler may answer { consumed: true, retained } (kernel 4.160.0): the
+      // boolean rides the reply this RPC already returns. 'consumed' alone is a
+      // receipt for dispatch and says nothing of what the receiver kept.
+      if (result === 'consumed' || result?.consumed === true) {
         hopTrace?.('delivered');
-        return { consumed: true, atNode: meId, hops };
+        return { consumed: true, atNode: meId, hops, ...(typeof result?.retained === 'boolean' ? { retained: result.retained } : {}) };
       }
       if (isTerminal && capable) {
         hopTrace?.('terminal-not-target', { synaptome: node.synaptome.size });
@@ -1621,6 +1690,9 @@ export class AxonaPeer extends DHT {
       clearInterval(this._maintainTimer);
       this._maintainTimer = null;
     }
+    this._brStopped = true;                                    // 4.163.0: no return after stop
+    if (this._brTimer) { clearTimeout(this._brTimer); this._brTimer = null; }
+    try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
     // Retire the pub/sub machinery on the abrupt path too — a stopped peer
     // must not keep ticking, retrying pendings, or verifying roots (see the
     // matching teardown in leave() step 2c for the field incident).
@@ -2085,7 +2157,21 @@ export class AxonaPeer extends DHT {
       for (const [k, r] of this._fillCache) if (r.src === 'pex') { n++; if (!oldest || r.at < oldest.r.at) oldest = { k, r }; }
       if (n >= pexCap && oldest) { this._fillCache.delete(oldest.k); this._pexStats.evicted++; }
     }
-    if (this._fillCache.size >= this._maintainCfg.kCache) { this._fillStats.nominateRefusedFull++; return false; }
+    if (this._fillCache.size >= this._maintainCfg.kCache) {
+      // 4.162.0: a full cache makes room by dropping the OLDEST candidate that
+      // has EXHAUSTED its attempts. Before, exhausted candidates were kept for
+      // ever and a cache of them refused every new nominee (west: 14026
+      // refusals, 3 of 50 admitted). A candidate still on its schedule is
+      // never evicted; with none exhausted the refusal stands.
+      let victim = null;
+      const g = this._attemptGuard;
+      if (g && typeof g.expiredOf === 'function') {
+        for (const [k, r] of this._fillCache) if (g.expiredOf(k) && !g.inflightOf?.(k) && (!victim || r.at < victim.r.at)) victim = { k, r };
+      }
+      if (!victim) { this._fillStats.nominateRefusedFull++; return false; }
+      this._fillCache.delete(victim.k);
+      this._fillStats.evictedExhausted = (this._fillStats.evictedExhausted ?? 0) + 1;
+    }
     this._fillCache.set(id, { src, at: Date.now() });
     this._fillStats.nominated++;
     return true;
@@ -2100,9 +2186,176 @@ export class AxonaPeer extends DHT {
   _fillAvailability(excludeOwn = false) {
     const node = this._node; const guard = this._attemptGuard;
     if (!node?.synaptome) return 0;
-    const cap = this._capM();
+    const cap = this._fillCap();
     const inflight = guard ? guard.inflightCount() - (excludeOwn ? 1 : 0) : 0;
     return (cap - node.synaptome.size) - Math.max(0, inflight);
+  }
+
+  // ── 4.163.0: the periodic bridge return (Bridge-Return v0.4, item 5) ──────
+
+  /** Armed: configured, with an address to dial, on a transport that can run a return session. */
+  _bridgeReturnArmed() {
+    return !!this._brCfg && !!this._brPlan && (this._brPlan.seeds.length > 0 || this._brPlan.firstBridgeUrl != null)
+      && typeof this._node?.transport?.bridgeReturn === 'function';
+  }
+  /**
+   * THE FILL'S CEILING (5.6). A return needs two outbound channels: the
+   * bridge's own handle and one exploratory name. Both are class-M
+   * reservations and M + I may not pass H, so a fill that runs to M leaves
+   * no slot for either. Armed, the fill stops `reserve` short of M. The two
+   * slots it leaves are INSIDE M: nothing is ever dialled past the cap, and
+   * the admission gate still decides against M itself.
+   */
+  _fillCap() {
+    const cap = this._capM();
+    return this._bridgeReturnArmed() ? Math.max(1, cap - this._brCfg.reserve) : cap;
+  }
+  /** Is `id` the exploratory candidate of the trial now running? */
+  _isReturnCandidate(id) { const tr = this._brTrial; return !!tr && !tr.done && tr.cand === id; }
+
+  /** Arm the next tick on the lattice. One timer; a tick is never replayed. */
+  _brSchedule() {
+    if (this._brStopped || this._brTimer || !this._bridgeReturnArmed()) return;
+    const c = this._brCfg; const now = c.now();
+    if (this._brOrigin === null) this._brOrigin = now;
+    if (this._brPhase === null) this._brPhase = c.phaseMs !== null ? c.phaseMs % c.periodMs : drawPhase(c.periodMs, c.rnd);
+    const at = nextTickAt({ originMs: this._brOrigin, phaseMs: this._brPhase, periodMs: c.periodMs, now });
+    this._brTimer = setTimeout(() => {
+      this._brTimer = null;
+      this._bridgeReturnTick().catch(() => { /* a return that throws is a return that did not happen */ }).finally(() => this._brSchedule());
+    }, Math.max(0, at - now));
+    if (typeof this._brTimer?.unref === 'function') this._brTimer.unref();
+  }
+
+  /**
+   * ONE return: the pick, then at most the first bridge, inside one session
+   * bound; then the trial of one sampled name. Returns the outcome it was
+   * counted under, or null when it did not run.
+   */
+  async _bridgeReturnTick() {
+    if (this._brStopped || !this._bridgeReturnArmed()) return null;
+    const c = this._brCfg; const S = this._brStats; const t = this._node.transport;
+    if (this._brRunning) { S.skippedOverlap++; return null; }
+    this._brRunning = true;
+    try {
+      const t0 = c.now();
+      const order = this._brPlan.pick(t0, c.rnd);
+      if (order.length === 0) { S.end('no-address'); this._emitLog?.('info', 'bridge-return', { outcome: 'no-address' }); return 'no-address'; }
+      let res = null, url = null;
+      for (let i = 0; i < order.length; i++) {
+        const left = c.sessionMs - (c.now() - t0);
+        if (i > 0 && left < 250) break;                               // no time left for the fallback
+        // The pick may not spend the whole bound when a fallback waits behind it.
+        const budget = (i === 0 && order.length > 1) ? Math.ceil(left * 0.6) : left;
+        url = order[i];
+        S.attempt(url, { fallback: i > 0 });
+        let r = null;
+        try { r = await t.bridgeReturn({ url, timeoutMs: budget }); } catch { r = null; }
+        const o = r?.outcome;
+        if (o === 'bound' || o === 'already-held' || o === 'hello') { S.hello(url); this._brPlan.recordSuccess(url); res = r; break; }
+        if (o === 'overlap' || o === 'stopped') break;                 // not the address's failure
+        S.timeout(url);
+        this._brPlan.recordFailure(url, c.now());
+      }
+      if (!res) { S.end('no-hello'); this._emitLog?.('info', 'bridge-return', { outcome: 'no-hello', tried: order.length }); return 'no-hello'; }
+      return await this._brTrialRun(res, url);
+    } finally { this._brRunning = false; }
+  }
+
+  /**
+   * The trial of ONE exploratory name (5.6). The candidate is dialled past
+   * the fill's ceiling, into a reserved slot, with its offer carried by the
+   * bridge that named it. When it binds it is HELD, not admitted: no
+   * incumbent is touched. `decide` rules; the default releases.
+   */
+  async _brTrialRun(res, url) {
+    const c = this._brCfg; const S = this._brStats; const node = this._node; const t = node.transport;
+    const bridgeId = typeof res.bridgeId === 'bigint' ? res.bridgeId : null;
+    const trial = { url, bridgeId, opened: res.outcome === 'bound', cand: null, done: false, onBound: null };
+    this._brTrial = trial;
+    const finish = (outcome) => {
+      trial.done = true;
+      if (trial.cand !== null) this._brVia.delete(toHex(trial.cand).toLowerCase());
+      // The channel to the bridge was opened for this return and is given
+      // back with it; a channel this node already held is not touched.
+      if (trial.opened && bridgeId !== null) this._brRelease(bridgeId);
+      if (this._brTrial === trial) this._brTrial = null;
+      S.end(outcome);
+      this._emitLog?.('info', 'bridge-return', { outcome, url, session: res.outcome, sample: Array.isArray(res.sample) ? res.sample.length : 0, cand: trial.cand !== null ? toHex(trial.cand).slice(0, 10) : null });
+      return outcome;
+    };
+    let bridgeUp = false;
+    try { bridgeUp = bridgeId !== null && typeof t.isConnected === 'function' && t.isConnected(bridgeId) === true; } catch { bridgeUp = false; }
+    if (!bridgeUp) return finish('hello');                               // no channel to carry an introduction
+    const now = c.now();
+    let bound = []; try { bound = t.boundPeers?.() ?? []; } catch { bound = []; }
+    const isHeld = (hex) => { try { const b = fromHex(hex); return node.synaptome.has(b) || bound.some((x) => x === b); } catch { return true; } };
+    const candHex = chooseExploratory(res.sample, { self: toHex(node.id), isHeld, recent: this._brRecent, now, rnd: c.rnd });
+    if (candHex === null) return finish('hello');
+    this._brRecent.add(candHex, now);
+    const cand = fromHex(candHex);
+    trial.cand = cand;
+    this._brVia.set(candHex, { via: bridgeId, exp: Date.now() + c.trialBindMs });
+    const boundP = new Promise((resolve) => { trial.onBound = resolve; });
+    let dial = 'skip';
+    try { dial = await this._considerCandidate(cand, 'bridge-return'); } catch { dial = 'failed'; }
+    if (dial !== 'held' && dial !== 'bound') return finish('hello');     // nothing went out
+    let timer = null;
+    const didBind = await Promise.race([boundP, new Promise((resolve) => { timer = setTimeout(() => resolve(false), c.trialBindMs); if (typeof timer?.unref === 'function') timer.unref(); })]);
+    clearTimeout(timer);
+    if (didBind !== true || this._brStopped) return finish('usable-sample');
+    // THE VERDICT. An introduction is a reason to try a peer; it is never
+    // by itself a reason to retire one. So:
+    //   * a FREE slot: the candidate is kept. Nobody is retired, so no
+    //     evidence of added reach is owed, and this is the edge that joins
+    //     two halves when the table has room (the fill stops two short);
+    //   * no free slot: only `decide` (the reach trial) may rule a swap.
+    //     Without one the candidate is released and every incumbent stays.
+    let verdict = 'release', freeSlot = false;
+    // With the admission gate armed the gate says whether a slot is free; a
+    // relay without the gate has the plain rule, a table below its cap.
+    try {
+      if (this._gateCfg) { const d = this.gatePreflight(cand); freeSlot = d?.admit === true && d.how !== 'gate-swap'; }
+      else freeSlot = node.synaptome.size < this._capM();
+    } catch { freeSlot = false; }
+    if (freeSlot) verdict = 'promote';
+    else if (c.decide) { try { verdict = await c.decide({ cand, bridgeId, peer: this }); } catch { verdict = 'release'; } }
+    trial.done = true;                                                    // the hold ends; from here the gate rules as for any peer
+    if (verdict === 'promote') {
+      // The ordinary admission path for a bound peer, now that the hold is
+      // over: the gate when it is armed, the legacy insert when it is not. No
+      // await sits between the free-slot read above and this commit, so a
+      // free-slot verdict cannot turn into a swap here.
+      try { this._seedSynaptomeWithSponsor(cand); } catch { /* not admitted */ }
+      if (node.synaptome.has(cand)) return finish('promoted');
+    }
+    this._brRelease(cand);
+    return finish('released');
+  }
+
+  /**
+   * Give back a channel a return opened: the bridge's, or a candidate that
+   * was not promoted. ELECTIVE, so the policy is asked first (Close-Class):
+   * a peer that took on a duty while the trial ran is kept.
+   */
+  _brRelease(id) {
+    let ok = false; try { ok = this.mayRetire(id).ok === true; } catch { ok = false; }
+    if (!ok) { this._emitLog?.('info', 'bridge-return-release-blocked', { peer: toHex(id).slice(0, 10) }); return false; }
+    // The table entry goes with the channel, as at the gate's swap: a member
+    // with no channel is a dead hop every lookup would have to step around.
+    const node = this._node;
+    node?.synaptome?.delete(id);
+    node?.connections?.delete(id);
+    try { const p = node?.transport?.closeConnection?.(id); p?.catch?.(() => { /* best-effort */ }); } catch { /* closing */ }
+    return true;
+  }
+
+  /** What the return has done, for health dumps and fences. */
+  bridgeReturnStatus() {
+    if (!this._brCfg) return null;
+    const now = this._brCfg.now();
+    return { armed: this._bridgeReturnArmed(), running: this._brRunning, reserve: this._brCfg.reserve, periodMs: this._brCfg.periodMs, phaseMs: this._brPhase,
+             fillCap: this._fillCap(), plan: this._brPlan.snapshot(now), stats: this._brStats.snapshot(), recent: this._brRecent.size };
   }
 
   // ── TWO POOLS (axona-docs ca52384): the profile, the M cap, the classes ──
@@ -2470,7 +2723,7 @@ export class AxonaPeer extends DHT {
     // unchanged: the sweep ends by age, a late signal for a swept token is
     // ignored by the guard as before.
     try { guard.sweep?.(); } catch { /* bookkeeping only */ }
-    const cap = this._capM();
+    const cap = this._fillCap();   // 4.163.0: the fill stops short of M by the return's reserve
     const admitted = node.synaptome.size;
     const inflight = guard.inflightCount();
     // INTEGRATION (the Rule 2 pin; Aster 2e8142a5 R2-I1): dialing past the
@@ -3344,6 +3597,10 @@ export class AxonaPeer extends DHT {
     const syn = this._node?.synaptome;
     if (!syn) return;
     if (syn.has?.(sponsor)) return;
+    // 4.163.0 (Bridge-Return v0.4 5.6): the return's exploratory candidate is
+    // HELD when it binds, not admitted. It sits in the reserved slot while
+    // its trial runs and no incumbent is touched; the trial admits or closes.
+    if (this._isReturnCandidate(sponsor)) { try { this._brTrial.onBound?.(true); } catch { /* trial ended */ } return; }
     // Belt-and-braces: dedupe against any pre-existing hex-string key
     // from an older session before we standardise on BigInt.
     const sponsorHex = toHex(sponsor);
@@ -3704,13 +3961,15 @@ export class AxonaPeer extends DHT {
     const nearKeys = new Set(ranked.slice(0, cfg.kNear).map((r) => r.key).filter((k) => k !== null));
     let bridge = null;
     try { const b = node.transport?.bridgeNodeIdBig; bridge = (b != null) ? asId(b) : null; } catch { bridge = null; }
+    // 4.163.0: the bridge a return is running against is on service duty for the length of its trial.
+    const returnBridge = (this._brTrial && !this._brTrial.done && this._brTrial.bridgeId != null) ? this._brTrial.bridgeId : null;
     let am = this._axonaManager ?? null;
     if (!am) { try { am = this._engine?.axonFor?.(this._node) ?? null; } catch { am = null; } }
     const out = new Map();
     for (const e of entries) {
       const near = nearKeys.has(e.key);
       const band = (counts.get(groupOf(e.big)) ?? 0) <= cfg.sparseFloor;
-      const service = bridge !== null && e.big === bridge;
+      const service = (bridge !== null && e.big === bridge) || (returnBridge !== null && e.big === returnBridge);
       let duty = false;
       if (am && typeof am.obligationsOf === 'function') {
         try { duty = am.obligationsOf(toHex(e.big).toLowerCase()).length > 0; } catch { duty = true; }   // cannot say → held
@@ -6615,7 +6874,7 @@ export class AxonaPeer extends DHT {
       // availability here: the token is RELEASED (no count), nothing
       // consumed, the caller keeps the nomination. Legacy (unarmed) paths
       // unchanged.
-      if (this._fillArmed() && this._fillAvailability(true) <= 0 && !this._improveAdmits(peerId)) {   // Perimeter v0.1 §6: a predicted displacement is covered
+      if (this._fillArmed() && !this._isReturnCandidate(peerId) && this._fillAvailability(true) <= 0 && !this._improveAdmits(peerId)) {   // Perimeter v0.1 §6: a predicted displacement is covered; 4.163.0: the return's ONE candidate has a reserved slot
         this._verifyProbes = Math.max(0, (this._verifyProbes ?? 1) - 1);
         this._attemptGuard?.release?.(peerId, k);
         this._dialDeferredDeficit = (this._dialDeferredDeficit ?? 0) + 1;
@@ -6651,7 +6910,7 @@ export class AxonaPeer extends DHT {
       // dial the consume has already run and the open was the attempt, so a
       // failed open falls through to end(false) below when the identity is
       // still eligible (the re-read above released it otherwise), as before.
-      if (!openIsTheDial && this._fillArmed() && this._fillAvailability(true) <= 0 && !this._improveAdmits(peerId)) {
+      if (!openIsTheDial && this._fillArmed() && !this._isReturnCandidate(peerId) && this._fillAvailability(true) <= 0 && !this._improveAdmits(peerId)) {
         this._attemptGuard?.release?.(peerId, k);
         this._dialDeferredDeficit = (this._dialDeferredDeficit ?? 0) + 1;
         return 'deferred-deficit';
@@ -7080,8 +7339,8 @@ export class AxonaPeer extends DHT {
       node:     originNode,
     });
 
-    if (result === 'consumed') {
-      return { consumed: true, atNode: originNode.id, hops: 0 };
+    if (result === 'consumed' || result?.consumed === true) {
+      return { consumed: true, atNode: originNode.id, hops: 0, ...(typeof result?.retained === 'boolean' ? { retained: result.retained } : {}) };
     }
     if (isTerminal && capable) {
       return { consumed: false, atNode: originNode.id, hops: 0, terminal: true };
@@ -7220,6 +7479,20 @@ export class AxonaPeer extends DHT {
     const pre = this._relayReach ? this._relayReach.get(toBig.toString(16)) : null;
     const wasCached = !!(pre && (t0 - pre.ts) < RELAY_REACH_TTL_MS);
     const origin = (ctx) => { if (traced) this._emitLog?.('info', 'relay-signal-origin', { to: String(toHexId).slice(0, 12), kind: signal.kind, attempt: signal.attempt ?? null, ms: Date.now() - t0, ...ctx }); };
+    // 4.163.0 (Bridge-Return v0.4; v0.1 item 3 for this one case): a name a
+    // bridge gave us on a return is reached THROUGH that bridge, one hop.
+    // Across a split this node's own lookup cannot find it: every peer it
+    // holds is on its own side. The own lookup stays the fallback.
+    {
+      const vkey = String(toHexId).toLowerCase();
+      const via = this._brVia?.get(vkey);
+      if (via && via.exp > t0 && typeof via.via === 'bigint') {
+        try {
+          const r = await this.routeMessage(toBig, 'mesh:signal', { from: toHex(this._node.id), signal }, { rpath: [toHex(via.via), vkey] });
+          if (r && r.consumed) { origin({ reach: 'return-bridge', result: 'delivered', hops: r.hops ?? null, tries: 1 }); return; }
+        } catch { /* fall back to the own lookup */ }
+      } else if (via) { this._brVia.delete(vkey); }
+    }
     // SIGNAL RETURN ROUTE: a node whose offer reached us has a route TO us;
     // the reverse of its hops is tried first, and the own lookup stays the
     // fallback. Behind SIGNAL_RETURN_ROUTE (default off).

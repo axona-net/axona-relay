@@ -159,6 +159,13 @@ export {
   rankBridges,
   haversineKm,
 } from './bridgeDirectory.js';
+
+// 4.163.0: the policy of the periodic bridge return (Bridge-Return v0.4, item 5).
+export {
+  BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, entryTimestampOk,
+  BridgeReturnPlan, RecentAttempts, chooseExploratory, BridgeBook,
+  ReturnStats, RETURN_OUTCOMES,
+} from './bridgeReturn.js';
 export {
   buildEnvelope,
   verifyEnvelope,

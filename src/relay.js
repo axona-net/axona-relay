@@ -151,7 +151,46 @@ export const MESH_INFO_EVENTS = new Set([
   'reserve-refused', 'alloc-refused', 'alloc-unreserved-refused', 'attach-unreserved-refused',
   'reclass-refused', 'reclass-deferred', 'reclass-applied', 'reclass-deferred-refused',
   'mesh-degree-retire', 'mesh-make-room-retire',
+  // 0.208.0: the bridge return's session, one start and one end per return.
+  // None of these names matches the relay's INTERESTING pattern.
+  'return-session-start', 'return-session-end', 'return-session-dial', 'return-session-no-reserved-handle',
+  'return-socket-error', 'return-socket-create-failed', 'return-client-hello-failed',
 ]);
+
+/**
+ * THE PERIODIC BRIDGE RETURN (0.208.0, kernel 4.163.0; axona-docs
+ * Bridge-Return v0.4). A relay goes back to a bridge every period, whatever
+ * its peer count, and tries one name from that bridge's sample. ON BY DEFAULT
+ * (David's rule of 2026-12-03): with no setting a relay returns to the bridge
+ * it entered through, which is how a restarted bridge is found again.
+ *
+ *   RELAY_BRIDGE_RETURN=0            off
+ *   RELAY_BRIDGE_RETURN_SEEDS=a,b    ws(s) addresses of OTHER bridges the timer
+ *                                    may dial. This is what joins two halves
+ *                                    that entered through different bridges.
+ *                                    Seeds only: no directory entry is dialled
+ *                                    (David 2026-12-07, the first run).
+ *   RELAY_BRIDGE_RETURN_PERIOD_MS=n  the period (default 20 min; floor 10 s)
+ *
+ * A seed that is not a ws(s) address REFUSES TO START: a typo must not become
+ * a relay that silently never returns. Returns the peer option, or null.
+ */
+export function bridgeReturnFromEnv(env = process.env, bridgeUrl = null) {
+  if (env.RELAY_BRIDGE_RETURN === '0') return null;
+  const raw = typeof env.RELAY_BRIDGE_RETURN_SEEDS === 'string' ? env.RELAY_BRIDGE_RETURN_SEEDS : '';
+  const seeds = raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+  for (const s of seeds) {
+    if (!/^wss?:\/\/[^\s]+$/.test(s)) throw new Error(`RELAY_BRIDGE_RETURN_SEEDS: not a ws:// or wss:// address: ${JSON.stringify(s)}`);
+  }
+  const out = { seeds: [...new Set(seeds)], firstBridgeUrl: (typeof bridgeUrl === 'string' && /^wss?:\/\//.test(bridgeUrl)) ? bridgeUrl : null };
+  if (env.RELAY_BRIDGE_RETURN_PERIOD_MS != null && env.RELAY_BRIDGE_RETURN_PERIOD_MS !== '') {
+    const p = env.RELAY_BRIDGE_RETURN_PERIOD_MS;
+    if (!/^[0-9]+$/.test(p) || Number(p) < 10_000) throw new Error(`RELAY_BRIDGE_RETURN_PERIOD_MS: must be an integer of at least 10000, got ${JSON.stringify(p)}`);
+    out.periodMs = Number(p);
+  }
+  if (out.seeds.length === 0 && out.firstBridgeUrl === null) return null;
+  return out;
+}
 
 export function ledgerFromEnv(env = process.env) {
   return env.RELAY_LEDGER_ENFORCE === '1' ? { enforce: true } : null;
@@ -296,6 +335,7 @@ export function createRelay({ bridgeUrl, identity, region, onLog = () => {},
   // Constants per the proposal's table; arming anything is David's explicit
   // call, never a default.
   const { armedEnvs, armMaintain, armGate, armGuard, armPresence } = armingFromEnv(process.env);
+  const bridgeReturn = bridgeReturnFromEnv(process.env, bridgeUrl);   // throws on a malformed seed, before any socket
   assertArmingSupported(KERNEL_VERSION, armedEnvs);
   assertArmingCoherent(armedEnvs);   // row 12: maintenance only with the guard AND the gate
   const peer   = new AxonaPeer({ domain, node, nodeIdentity: identity, transport,
@@ -303,7 +343,11 @@ export function createRelay({ bridgeUrl, identity, region, onLog = () => {},
     ...(armMaintain ? { synaptomeMaintain: armMaintain } : {}),
     ...(armGate ? { admissionGate: armGate } : {}),
     ...(armGuard ? { attemptGuard: armGuard } : {}),
-    ...(armPresence ? { presence: armPresence } : {}) });
+    ...(armPresence ? { presence: armPresence } : {}),
+    ...(bridgeReturn ? { bridgeReturn } : {}) });
+  onLog('info', 'bridge-return-config', bridgeReturn
+    ? { armed: peer._bridgeReturnArmed?.() === true, seeds: bridgeReturn.seeds.length, first: bridgeReturn.firstBridgeUrl !== null, periodMs: peer.bridgeReturnStatus?.()?.periodMs ?? null, fillCap: peer.bridgeReturnStatus?.()?.fillCap ?? null }
+    : { armed: false });
 
   // JOIN-BLOCKING module assertion (Aster f9b7bd31 condition 2): prove every
   // requested module LANDED on the peer — createRelay runs before any

@@ -50,6 +50,7 @@ export class CompositeTransport extends Transport {
     /** @type {Map<string, Function>} */ this._reqHandlers = new Map();
     /** @type {Map<string, Function>} */ this._ntfHandlers = new Map();
     /** @type {Function[]}            */ this._peerDiedHandlers = [];
+    /** 4.162.0: the kernel's mesh signal relay, for subs added later. */ this._signalRelay = null;
     // Socket-is-bootstrap v0.5 (axona-docs 7a27d24, § Ownership): ONE
     // subscription per sub-transport for bind and death events, dispatched
     // through the ROUTE-TOKEN RULE below before any kernel handler sees them.
@@ -124,6 +125,10 @@ export class CompositeTransport extends Transport {
       this._setDialer(t);
     }
     this._subs.push(t);
+    // 4.162.0 (bridge island, 2026-12-03): a sub added AFTER the kernel set
+    // its mesh signal relay gets it here. A bridge adds its mesh transport
+    // after peer.start(); without this the relay never reached it.
+    if (this._signalRelay && typeof t.setSignalRelay === 'function') { try { t.setSignalRelay(this._signalRelay); } catch { /* sub refuses: its own log */ } }
     // Replay handler registrations to the new sub-transport (via its capability).
     for (const [type, h] of this._reqHandlers) this._fanOutRequest(t, type, h);
     for (const [type, h] of this._ntfHandlers) this._fanOutNotification(t, type, h);
@@ -138,6 +143,25 @@ export class CompositeTransport extends Transport {
     if (typeof t.onRouteChanged === 'function') t.onRouteChanged((n, token) => this._onSubRouteChanged(t, n, token));
     if (typeof t.onNegotiationFailed === 'function') for (const e of (this._negotiationFailedHandlers ?? [])) e.unsubs.push(t.onNegotiationFailed(e.handler));
     for (const reg of this._peerListRegistrars ?? []) reg(t);
+  }
+
+  /**
+   * 4.162.0 (bridge island, 2026-12-03). The kernel registers its mesh signal
+   * relay in AxonaPeer.start() on its transport IF that transport has this
+   * method. A bridge's transport is this composite, which had none, so on a
+   * bridge the relay was never registered: with the upstream socket retired
+   * (socket-is-bootstrap) every outbound offer was dropped at the source,
+   * each drop was counted as the TARGET's negotiation timeout, the fill
+   * exhausted its candidates and both production bridges sat at 3 and 10 of
+   * 50 (east /diag, west /diag 2026-12-03). The sink is kept and handed to
+   * every sub that has the hook, present and future. null clears it.
+   */
+  setSignalRelay(fn) {
+    if (fn !== null && typeof fn !== 'function') throw new TypeError('CompositeTransport.setSignalRelay: fn must be a function or null');
+    this._signalRelay = fn;
+    let n = 0;
+    for (const t of this._subs) if (typeof t.setSignalRelay === 'function') { try { t.setSignalRelay(fn); n++; } catch { /* sub refuses: its own log */ } }
+    this._log('signal-relay-set', { subs: n, cleared: fn === null });
   }
 
   // ── Route-token rule (socket-is-bootstrap v0.5, § Ownership) ───────────
@@ -225,6 +249,21 @@ export class CompositeTransport extends Transport {
     const oldBoot = rec.admitted.sub.isBootstrap === true;
     const newBoot = t.isBootstrap === true;
     if (oldBoot && !newBoot) {                              // (b) socket → mesh: the switch
+      // 4.162.0 SWITCH POLICY (Orion DRB-4, Aster 5ef7590c): asked BEFORE the
+      // socket route is superseded. A refusal changes nothing: the socket
+      // stays the admitted route, the refused sub is neither admitted nor
+      // superseded (so its later death cannot kill the identity), and the
+      // policy owner closes the channel it refused. A throw refuses.
+      if (this._switchPolicy) {
+        let ok = true;
+        try { ok = this._switchPolicy(nodeId, t, tok) !== false; }
+        catch (err) { ok = false; this._log('switch-policy-threw', { err: err?.message }); }
+        if (!ok) {
+          this.routeStats.switchRefused = (this.routeStats.switchRefused ?? 0) + 1;
+          this._log('switch-refused-by-policy', { nodeId: String(nodeId), to: t.constructor?.name, token: tok });
+          return 'ignore';
+        }
+      }
       this._supersede(rec, nodeId, rec.admitted.sub, rec.admitted.token, 'switch');
       rec.admitted = { sub: t, token: tok };
       this.routeStats.switched++;
@@ -253,6 +292,20 @@ export class CompositeTransport extends Transport {
   setBindPolicy(fn) {
     if (fn !== null && typeof fn !== 'function') throw new TypeError('setBindPolicy: fn must be a function or null');
     this._bindPolicy = fn;
+  }
+
+  /**
+   * 4.162.0: a SWITCH POLICY, consulted when an identity admitted on a
+   * bootstrap sub binds on a non-bootstrap one (verdict (b), socket → mesh),
+   * before the socket route is superseded. `fn(nodeIdBig, sub, token) →
+   * boolean`; false leaves the admitted route where it is. The bind policy is
+   * NOT asked for a switch (the identity is already admitted), so a rule that
+   * must hold for both, such as a bridge's retired-identity cooldown, is
+   * installed in both. Null clears it.
+   */
+  setSwitchPolicy(fn) {
+    if (fn !== null && typeof fn !== 'function') throw new TypeError('setSwitchPolicy: fn must be a function or null');
+    this._switchPolicy = fn;
   }
 
   /**

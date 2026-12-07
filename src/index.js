@@ -332,7 +332,9 @@ async function main() {
       try { mesh = transport?.mesh?.degreeStats?.() ?? null; } catch { mesh = null; }
       // Each line has its OWN guard (Aster cd4d626b): a throw while building or
       // writing health-dump is reported and peer-dump is still attempted.
-      try { onLog('info', 'health-dump', buildHealthDump(h, { ledger, mesh })); }
+      let bridgeReturn = null;
+      try { bridgeReturn = peer?.bridgeReturnStatus?.() ?? null; } catch { bridgeReturn = null; }
+      try { onLog('info', 'health-dump', buildHealthDump(h, { ledger, mesh, bridgeReturn })); }
       catch (e) { try { onLog('warn', 'health-dump-failed', { err: String(e && e.message || e) }); } catch { /* */ } }
       try { onLog('info', 'peer-dump', buildPeerDump(h, transport, { relay: RELAY_VERSION, kernel: KERNEL_VERSION })); }
       catch (e) { try { onLog('warn', 'peer-dump-failed', { err: String(e && e.message || e) }); } catch { /* */ } }

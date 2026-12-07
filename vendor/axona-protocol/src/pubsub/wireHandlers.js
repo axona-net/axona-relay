@@ -21,6 +21,9 @@ import {
 import { idHex, idBig, lc, isHexId } from './ids.js';
 // Step-down hold re-entry guard (see _holdIntercept, 4.102.0): how long a
 // forward's return nonce is remembered, and how many may be outstanding.
+// 4.160.0 REPLICATE DELTA: the eager (per-write) cohort replicate. Armed, it may
+// send a credited replica only the messages newer than its last credited push.
+const EAGER = Object.freeze({ eager: true });
 const HOLD_REENTRY_MS = 10_000;
 const HOLD_FWD_MAX    = 256;
 const randomNonce = () => {
@@ -808,7 +811,7 @@ export const wireHandlersMethods = {
       // Q2/C4: the outcome is READ, not discarded. `.catch(() => {})` here used to
       // swallow the only evidence available and confirm regardless, so a publish
       // whose every replication push exhausted still reported durable.
-      const rep = await this._replicateRole(role.topicId, role, bridge, this._now())
+      const rep = await this._replicateRole(role.topicId, role, bridge, this._now(), null, -1, { eager: true, coverTs: ts })
         // A REJECTION FABRICATES NOTHING (Aster, on v4.58.2). I had this catch
         // asserting dispatched:true, snapshot:true — inventing evidence flags for a
         // call that threw, in the middle of a change whose entire purpose is that
@@ -1160,8 +1163,65 @@ export const wireHandlersMethods = {
     let dep = null;
     if (payload.from && isHexId(lc(payload.from))) dep = lc(payload.from);
     else if (meta?.fromId != null) { try { dep = lc(idHex(idBig(meta.fromId))); } catch { /* unresolvable: no pin */ } }
-    await this._ingestEnqueue(() => this._syncIngest(payload, meta, 'REPLICATE'), dep);   // inline path completes here; queued path returns at once
-    return 'consumed';
+    const how = await this._ingestEnqueue(() => this._syncIngest(payload, meta, 'REPLICATE'), dep);   // inline path completes here; queued path returns at once
+    // 4.160.0 (Aster 0fe7b43e; shape Orion e4d19e7b). 'consumed' has always meant
+    // "taken for ingest", and it is answered for a frame that was queued and for
+    // one dropped at a full queue. A sender running REPLICATE_DELTA marks its
+    // content pushes with `rd` and is told what was KEPT, in the reply this RPC
+    // already returns. A sender that sends no `rd` gets the answer it always got.
+    if (!payload.rd || typeof payload.rd !== 'object') return 'consumed';
+    return { consumed: true, retained: this._replicaRetained(payload, dep, how) };
+  },
+  // RETAINED: true only when the ingest RAN TO ITS END in this call, every body
+  // the frame carried is now held (or stands killed), and the frame continues
+  // what this role already confirmed FROM THIS SENDER:
+  //   a full push (since null) starts a chain at rd.hw;
+  //   a delta (since S -> hw) is accepted only if the chain stands at S.
+  // The chain is this node's own record. It is dropped when a frame for the
+  // topic is queued or dropped, when a body the frame carried is not held, when
+  // the caps evict a body (_cachePush), and when the sender changes. A backup
+  // holding MORE than the root (a superset) does not break it.
+  // DOES THE RECORD HELD HERE COVER THE DELETION IN THE FRAME (Aster 28643872).
+  // A tombstone KEY is not that. One message can carry successive deletion
+  // records (the author kills again; _onKill advances the tombstone), and a
+  // record outlives its use until the sweep removes it. The record held covers
+  // the one sent only when it is CURRENT (not past its own expiry) and, by the
+  // ordering the kill path already uses:
+  //   the frame carries a signed kill -> this node holds a signed kill by the
+  //     SAME author that is not older on the author's clock (authorAfter);
+  //   the frame carries none (proof-less carrier) -> the held root stamp is
+  //     not below the frame's.
+  _tombCovers(role, d) {
+    const t = role.tombstones.get(d.msgId);
+    if (!t || !((t.exp ?? 0) > this._now())) return false;
+    const k = (this._killProofs && d.kill && typeof d.kill === 'object') ? d.kill : null;
+    if (k) {
+      const h = t.kill;
+      if (!h || lc(h.signerPubkey ?? '') !== lc(k.signerPubkey ?? '')) return false;
+      return !authorAfter(k.ts, k.seq, h.ts, h.seq);            // the frame's kill is not strictly after the one held
+    }
+    return !Number.isFinite(d.killTs) || (Number.isFinite(t.killTs) && t.killTs >= d.killTs);
+  },
+  _replicaRetained(payload, fromHex, how) {
+    let tb = null; try { tb = idBig(payload.topicId); } catch { tb = null; }
+    const role = tb !== null ? this.axonRoles.get(tb) : null;
+    if (!role) return false;
+    const rd = payload.rd;
+    const drop = () => { role.replicaChain = null; return false; };
+    if (how !== 'inline' || !fromHex || !Number.isFinite(rd.hw)) return drop();
+    for (const m of (Array.isArray(payload.msgs) ? payload.msgs : [])) {
+      if (!m || !(role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId))) return drop();
+    }
+    // DELETIONS TOO (Aster 650e31bf). Every push carries the sender's active
+    // deletion records, and the eager kill path confirms a kill on this answer.
+    // A record this node did not install is not retained.
+    for (const d of (Array.isArray(payload.dels) ? payload.dels : [])) {
+      if (!d || !d.msgId || !this._tombCovers(role, d)) return drop();
+    }
+    if (rd.since === null || rd.since === undefined) { role.replicaChain = { from: fromHex, hw: rd.hw }; return true; }
+    const c = role.replicaChain;
+    if (c && c.from === fromHex && c.hw === rd.since) { c.hw = rd.hw; return true; }
+    return drop();
   },
 
   // ── DELIVER (parent → subscriber; a relay re-fans down the tree) ──────
@@ -1589,7 +1649,7 @@ export const wireHandlersMethods = {
       if (added) {
         this._log('info', 'tombstone-claim-added', { msgId: String(target).slice(0, 12), claims: existing.claims.size });
         this._fanout(role, { del: true, msgId: target, killTs: existing.killTs, signer: existing.signer, publishTs: existing.killTs, seq: existing.seq, ...(existing.kill ? { kill: existing.kill } : {}), claims: [...existing.claims.values()] }, null);
-        if (role.isRoot && this._rootReplicas) { const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null; this._replicateRole(topicBig, role, bridge, this._now()).catch(() => {}); }
+        if (role.isRoot && this._rootReplicas) { const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null; this._replicateRole(topicBig, role, bridge, this._now(), null, -1, EAGER).catch(() => {}); }
       }
     }
     // Orion CL-1b: the SAME author's NEWER kill advances the standing tombstone
@@ -1602,7 +1662,7 @@ export const wireHandlersMethods = {
       existing.exp = this._now() + TTL_MS;
       this._log('info', 'tombstone-advanced', { msgId: String(target).slice(0, 12), killAuthorTs: proof.ts });
       this._fanout(role, { del: true, msgId: target, killTs: existing.killTs, signer: existing.signer, publishTs: existing.killTs, seq: existing.seq, kill: proof, ...(existing.claims?.size ? { claims: [...existing.claims.values()] } : {}) }, null);
-      if (role.isRoot && this._rootReplicas) { const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null; this._replicateRole(topicBig, role, bridge, this._now()).catch(() => {}); }
+      if (role.isRoot && this._rootReplicas) { const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null; this._replicateRole(topicBig, role, bridge, this._now(), null, -1, EAGER).catch(() => {}); }
       this._confirmPending(topicBig, target);          // Orion RAK-APP(c): the advanced kill confirms and reaches the app
       this._deliverKillToApp(topicBig, target, existing.killTs, existing.seq);
       return;
@@ -1618,7 +1678,7 @@ export const wireHandlersMethods = {
       this._fanout(role, { del: true, msgId: target, killTs: existing.killTs, signer: existing.signer, publishTs: existing.killTs, seq: existing.seq, kill: proof, ...(existing.claims?.size ? { claims: [...existing.claims.values()] } : {}) }, null);   // Orion CL-2: claims ride every fan-out
       if (role.isRoot && this._rootReplicas) {
         const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null;
-        this._replicateRole(topicBig, role, bridge, this._now()).catch(() => {});
+        this._replicateRole(topicBig, role, bridge, this._now(), null, -1, EAGER).catch(() => {});
       }
       return;
     }
@@ -1650,7 +1710,7 @@ export const wireHandlersMethods = {
         // Q2/C4: same gate as the publish path — a kill is a publish plus a side
         // effect, so a tombstone whose every replication push failed must not
         // report durable either.
-        this._replicateRole(topicBig, role, bridge, this._now())
+        this._replicateRole(topicBig, role, bridge, this._now(), null, -1, EAGER)
           .catch((e) => ({ attempted: 1, verified: 0, failed: 1, unsupported: 0, violation: 0, failures: [], reason: String(e?.message || e) }))
           .then((rep) => {
             if (rep.attempted > 0 && rep.verified === 0) {

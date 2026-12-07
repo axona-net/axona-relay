@@ -151,6 +151,8 @@ export class ChannelLedger {
       reserved: 0, reservationsConsumed: 0, reservationsReleased: 0, reservationsExpired: 0,
       refusedM: 0, refusedI: 0, wouldRefuseM: 0, wouldRefuseI: 0, reclassed: 0, reclassRefused: 0,
       allocUnreserved: 0, reclassDeferred: 0, reclassApplied: 0,
+      // 4.161.0 door reserve: refusals by reason the bridge's /healthz reports.
+      refusedTargetI: 0, refusedInbound: 0, refusedPhys: 0,
     };
     /** G6 capacity transfer: t → { cls, after } — a reclass waiting for channel `after` to be GONE. */
     this._pendingReclass = new Map();
@@ -161,10 +163,19 @@ export class ChannelLedger {
   /** Is the two-pool contract armed on this ledger? */
   get armed() { return this.pools !== null; }
 
+  /** 4.161.0: the class-I target (door reserve), or null. */
+  get iTarget() { return (this.pools && Number.isInteger(this.pools.iTarget)) ? this.pools.iTarget : null; }
+
   /** Live channels charged in class `cls` ('M' | 'I'); null counts the unclassified. */
   chargedOf(cls) {
     let n = 0;
     for (const c of this._chan.values()) if (LIVE.has(c.state) && c.cls === cls) n++;
+    return n;
+  }
+  /** 4.161.0: channels of class `cls` the ledger still charges while CLOSING (released only at GONE). */
+  closingOf(cls) {
+    let n = 0;
+    for (const c of this._chan.values()) if (c.state === CHAN.CLOSING && c.cls === cls) n++;
     return n;
   }
   /** Reservations not yet consumed in class `cls`. */
@@ -200,10 +211,16 @@ export class ChannelLedger {
    * believed. A token is consumed by allocate(), released by release(), or
    * expires after reserveTtlMs.
    *
-   * @param {{ cls?: 'M'|'I'|null, dir: 'in'|'out', attempt?: string|null, generation?: string|null }} req
+   * 4.161.0 (Connection-Headroom v0.6): with the profile's `iTarget` set, a
+   * class-I reservation is refused 'target-I' once charged + reserved in I
+   * reaches the target, UNLESS it carries `reserve: 'door'`. Only the mesh
+   * sets that, from the local signalling key, through a policy the bridge
+   * installs; nothing on the wire reaches it. 'pool-I' at I is unchanged.
+   *
+   * @param {{ cls?: 'M'|'I'|null, dir: 'in'|'out', attempt?: string|null, generation?: string|null, reserve?: 'door'|null }} req
    * @returns {{ ok: boolean, token: string|null, why: string|null }}
    */
-  reserve({ cls = null, dir, attempt = null, generation = null } = {}) {
+  reserve({ cls = null, dir, attempt = null, generation = null, reserve = null } = {}) {
     this.sweepReservations();
     const d = dir === 'in' ? 'in' : 'out';
     let why = null;
@@ -216,12 +233,15 @@ export class ChannelLedger {
     if (this.armed) k = (cls === CLS.M || cls === CLS.I) ? cls : (d === 'in' ? CLS.I : CLS.M);
     if (this.chanAll() + resAll >= this.cPhys) why = 'phys';
     else if (k !== null && this.chargedOf(k) + this.reservedOf(k) >= this.pools[k]) why = `pool-${k}`;
+    else if (k === CLS.I && this.iTarget !== null && reserve !== 'door'
+      && this.chargedOf(CLS.I) + this.reservedOf(CLS.I) >= this.iTarget) why = 'target-I';
     else if (d === 'in' && this.chanInboundUnbound() + this.reservedDirOf('in') >= this.cInbound) why = 'inbound';
     else if (d === 'out' && this.chanOutboundPending() + this.reservedDirOf('out') >= this.pPending) why = 'pending';
     if (why !== null) {
       if (this.enforce) {
         if (d === 'in') this._stats.refusedIn++; else this._stats.refusedOut++;
         if (k === CLS.M) this._stats.refusedM++; else if (k === CLS.I) this._stats.refusedI++;
+        if (why === 'target-I') this._stats.refusedTargetI++; else if (why === 'inbound') this._stats.refusedInbound++; else if (why === 'phys') this._stats.refusedPhys++;
         this._log('reserve-refused', { cls: k, dir: d, why, all: this.chanAll(), reserved: resAll, chargedM: this.chargedOf(CLS.M), chargedI: this.chargedOf(CLS.I) });
         return { ok: false, token: null, why };
       }
@@ -581,7 +601,7 @@ export class ChannelLedger {
     };
     return {
       bounds: { cPhys: this.cPhys, cInbound: this.cInbound, pPending: this.pPending, enforce: this.enforce },
-      pools: this.pools ? { M: this.pools.M, I: this.pools.I, H: this.pools.H } : null,
+      pools: this.pools ? { M: this.pools.M, I: this.pools.I, H: this.pools.H, iTarget: this.iTarget } : null,
       byClass, reservations: this._res.size, reclassPending: this._pendingReclass.size,
       all: this.chanAll(), byState,
       inboundUnbound: this.chanInboundUnbound(), outboundPending: this.chanOutboundPending(),

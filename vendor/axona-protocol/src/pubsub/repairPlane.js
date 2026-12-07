@@ -554,16 +554,17 @@ export const repairPlaneMethods = {
         this._pinInFlight(dependency);
         try { await fn(); } catch { /* ingest is best-effort; anti-entropy re-heals */ }
         finally { this._ingestInlineActive = false; this._unpinInFlight(dependency); }
-        return;
+        return 'inline';                              // fn has RUN to its end (4.160.0: the caller may then read what was kept)
       }
     }
     if (q.length >= INGEST_QUEUE_MAX) {
       this._ingestDropped = (this._ingestDropped || 0) + 1;
       if ((this._ingestDropped & 255) === 1) this._log('warn', 'ingest-overflow', { dropped: this._ingestDropped, queued: q.length });
-      return;
+      return 'dropped';
     }
     q.push({ fn, dep: dependency });
     if (!this._ingestPumping) { this._ingestPumping = true; this._ingestPump(); }
+    return 'queued';
   },
 
   async _ingestPump() {
@@ -949,7 +950,35 @@ export const repairPlaneMethods = {
   // that are hit most and matter least. The early return previously carried a
   // dead `unreported` key (a v4.57.0 leftover) and omitted unsupported/violation,
   // so those read `undefined` on exactly the quiet paths.
-  async _replicateRole(t, role, bridge, now, budget = null, idx = -1) {
+  // REPLICA STAMPS (4.160.0 REPLICATE DELTA; Orion eed879b0 RD-0, RD-2, RD-3).
+  // role.replicaHw: memberHex -> the stamp up to which that member is known to
+  // hold everything. role.replicaHwGen counts invalidations; a push in flight
+  // across one records no stamp when its verdict lands.
+  //   _replicaHwClear(role)        every stamp (a ROOT transition)
+  //   _replicaHwClear(role, hex)   one member (a push not consumed; left the cohort)
+  //   _replicaHwBelow(role, ts)    a body entered the cache at ts (called from
+  //                                _cachePush, the one place a body is added):
+  //                                every stamp >= ts no longer proves the member
+  //                                holds everything up to it, and a push in flight
+  //                                that would record such a stamp must not
+  // role.replicaHwSent: the largest stamp any round has been sent with. A body at
+  // or below it may be missing from a push still in flight.
+  // A stamp is _highWater at the send. The cache is in ARRIVAL order, so that can
+  // be BELOW the newest body the push carried (Orion RD-4: a DELIVER from a root
+  // whose clock runs ahead, then a local publish). A stamp that is too low is
+  // safe: the next delta re-sends what lies above it and the ingest is a union.
+  // A stamp is never above what was sent, and _replicaHwBelow removes it the
+  // moment a body enters at or below it.
+  _replicaHwClear(role, hex = null) {
+    role.replicaHwGen = (role.replicaHwGen | 0) + 1;
+    if (hex == null) role.replicaHw?.clear(); else role.replicaHw?.delete(hex);
+  },
+  _replicaHwBelow(role, ts) {
+    if (ts <= (role.replicaHwSent ?? -Infinity)) role.replicaHwGen = (role.replicaHwGen | 0) + 1;
+    if (role.replicaHw?.size) for (const [hex, hw] of role.replicaHw) if (ts <= hw) role.replicaHw.delete(hex);
+  },
+
+  async _replicateRole(t, role, bridge, now, budget = null, idx = -1, opts = null) {
     // `dispatched` and `snapshot` are the DURABILITY EVIDENCE FLAGS (Aster,
     // council 2026-08-01). The counters alone cannot carry the distinction the
     // ledger needs, and v4.58.1 proved it by getting both halves wrong:
@@ -1026,7 +1055,7 @@ export const repairPlaneMethods = {
       if (this._replicaInherit) want = this._inheritCohort(t, role, want, bridge);
     }
     const wantSet = new Set(want);
-    for (const hex of [...role.replicas.keys()]) if (!wantSet.has(hex)) role.replicas.delete(hex);   // retire those no longer in the cohort
+    for (const hex of [...role.replicas.keys()]) if (!wantSet.has(hex)) { role.replicas.delete(hex); this._replicaHwClear(role, hex); }   // retire those no longer in the cohort
     // role.attempted is pruned to the SAME cohort, for the same reason and on the
     // same tick. It was described as "bounded" and was not: every failed,
     // unsupported or violating target stayed forever, so a long-lived root under
@@ -1060,7 +1089,35 @@ export const repairPlaneMethods = {
     // cheap and captures every convergence-relevant change (count, high-water,
     // tombstones); any union-ingest bumps it and re-arms one full push.
     const sig = `${role.cache.length}:${this._highWater(role)}:${role.tombstones.size}`;
+    // 4.160.0 REPLICATE DELTA (armed + eager caller only). A member gets a delta
+    // only with evidence it holds everything up to a known stamp: it is credited
+    // (role.replicas, 'consumed' — the only crediting path), a high-water was
+    // recorded at that credit and no push to it has failed since (a failure
+    // clears the stamp), and the last full push is inside the backstop.
+    // Everyone else falls through to the full/keepalive decision below, unchanged.
+    // role.sync.sig is NOT advanced by a round that sent ANY member a delta (Orion
+    // RD-1): sig and lastFullAt mean "every member of this cohort was sent the
+    // full snapshot at sig", and the next sweep relies on that to decide between
+    // a full push and a keepalive.
+    // gen0 / epoch0 (Orion RD-3): this function awaits its sends. A stamp is
+    // recorded afterwards only if nothing invalidated stamps meanwhile and the
+    // role is still the same ROOT incarnation. Captured here, in the same
+    // synchronous stretch that assembles the payloads below.
+    const hwNow = this._highWater(role);
+    if (this._replicateDelta && !(hwNow <= role.replicaHwSent)) role.replicaHwSent = hwNow;
+    const gen0 = role.replicaHwGen | 0, epoch0 = role.epoch;
+    const deltaFor = new Map();
+    if (this._replicateDelta && opts?.eager && (now - (role.sync.lastFullAt || 0)) < ROOT_REPLICATE_FULL_MS) {
+      for (const hex of want) {
+        const hw = role.replicaHw?.get(hex);
+        if (role.replicas.has(hex) && Number.isFinite(hw)) deltaFor.set(hex, hw);
+      }
+    }
+    // Armed, an eager round after a stamp was dropped is full for that reason
+    // alone (Orion RD-4): sig can stand still across a publish when the cache is
+    // at its cap or its last entry is not its newest.
     const full = sig !== role.sync.sig
+      || (this._replicateDelta && !!opts?.eager && want.some((hex) => !Number.isFinite(role.replicaHw?.get(hex))))
       || want.some((hex) => !role.replicas.has(hex))
       || (now - (role.sync.lastFullAt || 0)) >= ROOT_REPLICATE_FULL_MS;
     // Full-push budget (task #332, I-11): when the tick's budget is spent, a
@@ -1116,30 +1173,70 @@ export const repairPlaneMethods = {
     const declares = this.dht?.verdictsSupported;
     const sent = want.map((hex) => {
       let p;
-      try { p = this._syncPush(idBig(hex), t, role, 'COHORT_REPLICATE', { full }); }
+      // rd (armed, content-bearing pushes only): what this push claims. `since`
+      // is the stamp a delta starts from (null on a full push), `hw` the stamp it
+      // reaches. A receiver that understands it answers `retained` (Aster 0fe7b43e).
+      const isDelta = deltaFor.has(hex);
+      const rd = (this._replicateDelta && (isDelta || full)) ? { since: isDelta ? deltaFor.get(hex) : null, hw: hwNow } : null;
+      try { p = this._syncPush(idBig(hex), t, role, 'COHORT_REPLICATE', isDelta ? { sinceHw: deltaFor.get(hex), rd } : { full, rd }); }
       catch { return { hex, verdict: 'failed' }; }                  // sync throw
       return Promise.resolve(p).then(
-        (r) => ({ hex, verdict: dispatchVerdict(r, declares) }),
+        (r) => ({ hex, verdict: dispatchVerdict(r, declares), retained: (r && typeof r === 'object') ? r.retained : undefined }),
         () => ({ hex, verdict: 'failed' }),                          // async reject
       );
     });
     // dispatched:true — these pushes really went out, so the outcome IS evidence.
     // snapshot carries whether the payload contained the role's state: only a
     // FULL push can testify about a message. See the nil() header above.
-    const out = { attempted: want.length, verified: 0, failed: 0, unsupported: 0, violation: 0,
-                  dispatched: true, snapshot: !!full, failures: [] };
+    // The full-push record advances only when EVERY member was sent the full
+    // snapshot (RD-1). `snapshot` below is the weaker fact, that content went out.
+    const fullSent = !!full && deltaFor.size === 0;
+    const contentSent = (!!full && want.some((hex) => !deltaFor.has(hex))) || deltaFor.size > 0;
+    const out = { attempted: want.length, verified: 0, failed: 0, unsupported: 0, violation: 0, unretained: 0,
+                  dispatched: true, snapshot: contentSent, delta: deltaFor.size, failures: [] };
     // role.attempted is a BOUNDED DIAGNOSTICS RECORD, deliberately outside
     // role.replicas and outside every repair, confirm and handoff decision path.
     // It exists so the difference between "no evidence" and "evidence of failure"
     // is inspectable rather than inferred. Nothing reads it to decide anything.
     role.attempted ??= new Map();
-    for (const { hex, verdict } of await Promise.all(sent)) {
+    const verdicts = await Promise.all(sent);
+    const fresh = role.isRoot && role.epoch === epoch0 && (role.replicaHwGen | 0) === gen0;   // RD-3: read ONCE, before this round's own failures bump it
+    // DURABILITY IS ABOUT ONE MESSAGE (Aster 0fe7b43e). Armed, the eager caller
+    // names the pending message's stamp. A member counts toward `verified` only
+    // if its push COVERED that stamp (a full push, or a delta starting below it)
+    // and the receiver answered `retained: true`. Armed, a bare `consumed` is a
+    // receipt for dispatch and is NOT durability evidence, for a full push as for
+    // a delta (Aster 650e31bf): a peer that answers only the receipt still gets
+    // its full pushes and is still credited in role.replicas, and counts toward
+    // no publish's or kill's durability. Unarmed, nothing here changes.
+    const coverTs = this._replicateDelta && Number.isFinite(opts?.coverTs) ? opts.coverTs : null;
+    for (const { hex, verdict, retained } of verdicts) {
       if (verdict === 'consumed') {
-        out.verified++;
+        const isDelta = deltaFor.has(hex);
+        const covered = coverTs === null || (isDelta ? deltaFor.get(hex) < coverTs : !!full);
+        const kept = !this._replicateDelta || retained === true;
+        if (covered && kept) out.verified++; else out.unretained++;
         role.inheritRefused?.delete(hex);
         role.replicas.set(hex, { at: now, via: 'consumed' });        // the ONLY crediting path
+        // 4.160.0: a content-bearing push that was consumed proves the member holds
+        // everything up to hwNow (full) or had up to its old stamp and now the rest
+        // (delta). A keepalive proves nothing new about content.
+        // Never backwards (two rounds may land out of order), and never after an
+        // invalidation that happened while this push was in flight (RD-3).
+        // ONLY ON THE RECEIVER'S WORD (Aster 0fe7b43e). `consumed` is a receipt for
+        // dispatch: _onReplicate answers it for a frame it queued and for one it
+        // dropped. A stamp is recorded only when the receiver answered
+        // `retained: true`, which it does after its ingest has run. A kernel that
+        // does not answer it never earns a stamp and keeps getting full pushes.
+        if (fresh && retained === true && (full || isDelta)) {
+          const prev = (role.replicaHw ??= new Map()).get(hex);
+          role.replicaHw.set(hex, Number.isFinite(prev) ? Math.max(prev, hwNow) : hwNow);
+        } else if (retained !== true && role.replicaHw?.has(hex)) {
+          this._replicaHwClear(role, hex);                           // it held a stamp and did not confirm this push: the next one is full
+        }
         continue;
       }
+      this._replicaHwClear(role, hex);   // 4.160.0: no delta after a push that was not consumed; the next push to it is full
       if (this._replicaInherit) (role.inheritRefused ??= new Map()).set(hex, now);   // RI-2: read only by _inheritCohort
       out[verdict]++;
       out.failures.push({ id: hex.slice(0, 12), v: verdict });   // WHO the push failed to + its dispatch verdict — replication-failure attribution (#45/#432/#397)
@@ -1154,7 +1251,7 @@ export const repairPlaneMethods = {
     // A prior credit is NOT deleted when this tick fails: that entry records what
     // was true at its own `at`, and erasing it would replace a past fact with a
     // present one.
-    if (full) { role.sync.sig = sig; role.sync.lastFullAt = now; }
+    if (fullSent) { role.sync.sig = sig; role.sync.lastFullAt = now; }
     return out;
   },
 

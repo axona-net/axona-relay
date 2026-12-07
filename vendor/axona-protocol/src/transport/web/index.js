@@ -376,6 +376,10 @@ export function webTransport({
       for (const h of socketEvents.open) try { h(); } catch (e) { log('open-handler-threw', { err: e.message }); }
     });
     socket.addEventListener('close', (ev) => {
+      // 4.161.0 (Connection-Headroom v0.6, Aster 30837d12 point 3): a door
+      // retry lives only while THIS bootstrap socket does. Its close (a
+      // release, a reconnect, a new door epoch) cancels every pending retry.
+      try { mesh.cancelBootRetries?.(); } catch { /* mesh not yet built */ }
       socketOpen = false;
       stopBridgePingLoop();
       const code = ev && typeof ev.code === 'number' ? ev.code : null;
@@ -589,6 +593,16 @@ export function webTransport({
         catch (err) { log('signal-relay-threw', { to: toPeerId, err: err.message }); }
         if (took) { signalStats.meshMsgs++; signalStats.meshPeers.add(toPeerId); trace('mesh-relay'); return; }
       }
+      // 4.163.0 (Bridge-Return v0.4 5.2): a key minted by a return session
+      // leaves through THAT session's socket and no other. With the session
+      // over the signal is not sent: it never falls through to the primary
+      // socket, whose bridge issued a different set of handles.
+      if (isReturnKey(toPeerId)) {
+        const sent = returnSignalOut(toPeerId, payload);
+        if (sent) { signalStats.returnMsgs = (signalStats.returnMsgs ?? 0) + 1; trace('return'); return; }
+        signalStats.dropMsgs++; trace('dropped');
+        return false;
+      }
       if (typeof doorSignalSink === 'function' && !isHexId(toPeerId)) {
         let took = false;
         try { took = doorSignalSink(toPeerId, payload) === true; }
@@ -599,7 +613,10 @@ export function webTransport({
         signalStats.dropMsgs++;
         log('signal-drop-no-bridge', { to: toPeerId });
         trace('dropped');
-        return;
+        // 4.162.0: say so. The mesh ends an OFFER that never left as
+        // 'not-sent' at once; before, it waited 30 s and the kernel counted a
+        // negotiation timeout against a node that was never asked.
+        return false;
       }
       try {
         sendToBridge({ type: 'signal', to: toPeerId, payload });
@@ -608,6 +625,12 @@ export function webTransport({
       } catch (err) {
         log('signal-send-failed', { to: toPeerId, err: err.message });
         trace('send-failed');
+        // 4.162.0 (Aster a14617db): a send that threw did not leave either.
+        // Answer false, as for the no-path drop above, so the mesh ends the
+        // offer as 'not-sent' instead of holding it to its deadline and
+        // charging the far node for a local failure.
+        signalStats.dropMsgs++;
+        return false;
       }
     },
     log,
@@ -617,7 +640,7 @@ export function webTransport({
   // own reserved connection id (`c-self-<epoch>`) in the peer-list speaks
   // attempt-id signalling on that session, and so must we: a frame on that
   // key without an attempt id is dropped, never accepted as legacy.
-  mesh.setAttemptPolicy?.({ requireFor: (id) => typeof id === 'string' && id.startsWith(RESERVED_BRIDGE_ID_PREFIX) });
+  mesh.setAttemptPolicy?.({ requireFor: (id) => typeof id === 'string' && (id.startsWith(RESERVED_BRIDGE_ID_PREFIX) || (isReturnKey(id) && returnHandleOf(id).startsWith(RESERVED_BRIDGE_ID_PREFIX))) });
 
   // REF-1.1 S4a — Boundary-2 observers (SHADOW, DEFAULT-OFF). Built once, only
   // under the `frameRegistry` flag. `b2observe(wire, connId, body)` is a pure
@@ -1349,6 +1372,7 @@ export function webTransport({
   };
   const origStop = composite.stop.bind(composite);
   composite.stop = async () => {
+    try { returnSession?.finish?.('stopped'); } catch { /* ending */ }
     stopped = true;                     // suppress any pending reconnect
     if (reconnectTimer != null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     stopStaleChecker();
@@ -1570,6 +1594,181 @@ export function webTransport({
         : null;
     },
   });
+  // ═════════════════════════════════════════════════════════════════
+  // 4.163.0 — THE RETURN SESSION (axona-docs Bridge-Return v0.4, 5.2).
+  //
+  // A node that is already meshed goes back to a bridge: it opens a socket,
+  // takes that bridge's sample, opens a channel to the bridge's own handle
+  // and lets the socket go. The session is its OWN lifecycle:
+  //
+  //   * its own socket and its own deadline. It reads and writes none of
+  //     the primary socket's state: bridgeUrl, socket, graduated,
+  //     releasedBridgeId, bridgeNodeIdBig, the reconnect chain, the TURN
+  //     credential and the graduation watch are untouched, so a return
+  //     cannot change which bridge this node entered through or when it
+  //     re-dials it;
+  //   * its sample NEVER reaches mesh.onPeerList, which dials every handle
+  //     it is given, nor the kernel's peer-list handlers. The caller gets
+  //     the sample in the result and decides;
+  //   * at most ONE dial, to the bridge's reserved handle. The handle is
+  //     kept in the mesh under a key minted here (`ret<n>~<handle>`),
+  //     because a mesh key is the bridge's connection handle and two bridges
+  //     both issue `c1`, `c2`, …: under its bare handle a return would
+  //     collide with a peer the first bridge introduced;
+  //   * sessions never overlap, and stop() ends one.
+  //
+  // The bridge's own hello on the socket is verified and NOT answered: it
+  // tells the session which node the bridge is, so a channel this node
+  // already holds to it is not dialled a second time.
+  // ═════════════════════════════════════════════════════════════════
+  let returnSession = null;
+  let returnSeq = 0;
+  const returnStats = { sessions: 0, overlap: 0, bound: 0, alreadyHeld: 0, hello: 0, noHello: 0, lastOutcome: null };
+
+  function isReturnKey(key) { return typeof key === 'string' && /^ret\d+~/.test(key); }
+  function returnHandleOf(key) { return key.slice(key.indexOf('~') + 1); }
+  function returnSignalOut(key, payload) {
+    const s = returnSession;
+    if (!s || s.ended || !s.open || !key.startsWith(s.prefix)) return false;
+    try { s.sock.send(JSON.stringify({ type: 'signal', to: returnHandleOf(key), payload }, bigintReplacer)); return true; }
+    catch (err) { log('return-signal-send-failed', { err: String(err?.message || err).slice(0, 120) }); return false; }
+  }
+
+  /**
+   * Run one return session against `url`. Resolves (never rejects) with
+   *   { outcome, url, ms, bridgeId, peersOffered, sample }
+   * outcome: 'bound'         a channel to the bridge's own handle bound
+   *          'already-held'  this node already holds a channel to that bridge
+   *          'hello'         the bridge answered; no channel resulted
+   *          'no-hello'      the bridge did not answer inside the bound
+   *          'overlap'       another return session is running
+   *          'stopped' | 'bad-address'
+   * `sample` is the bridge's sanitised list of 66-hex ids (its `graduated`
+   * field); `bridgeId` is the bridge's node id as a BigInt when known.
+   */
+  composite.bridgeReturn = ({ url, timeoutMs = 15_000, helloWaitMs = 1_000 } = {}) => new Promise((resolve) => {
+    const startedAt = Date.now();
+    const done0 = (outcome) => resolve({ outcome, url, ms: Date.now() - startedAt, bridgeId: null, peersOffered: 0, sample: [] });
+    if (typeof url !== 'string' || !/^wss?:\/\//.test(url)) return done0('bad-address');
+    if (stopped) return done0('stopped');
+    if (returnSession) { returnStats.overlap++; return done0('overlap'); }
+    if (!(Number.isFinite(timeoutMs) && timeoutMs > 0)) timeoutMs = 15_000;
+
+    const n = ++returnSeq;
+    const s = { n, prefix: `ret${n}~`, url, sock: null, open: false, ended: false, connId: null, nonce: null,
+                bridgeId: null, peersOffered: 0, sample: [], reserved: null, key: null, welcomed: false,
+                timer: null, helloTimer: null, poll: null, offBound: null, resolveOnce: null };
+    returnSession = s;
+    returnStats.sessions++;
+    log('return-session-start', { n, url });
+
+    const finish = (outcome) => {
+      if (s.ended) return;
+      s.ended = true;
+      clearTimeout(s.timer); clearTimeout(s.helloTimer); clearInterval(s.poll);
+      try { s.offBound?.(); } catch { /* handler already gone */ }
+      // A dial that did not bind is taken down with the session: nothing of
+      // it may outlive the socket that carried its signalling.
+      if (s.key && outcome !== 'bound' && outcome !== 'already-held') {
+        try { mesh.disconnect?.(s.key, 'return-session-ended'); } catch { /* never opened */ }
+      }
+      if (s.sock) { try { s.sock.close(1000, 'return session over'); } catch { /* already closed */ } }
+      s.open = false;
+      if (returnSession === s) returnSession = null;
+      if (outcome === 'bound') returnStats.bound++;
+      else if (outcome === 'already-held') returnStats.alreadyHeld++;
+      else if (outcome === 'hello') returnStats.hello++;
+      else if (outcome === 'no-hello') returnStats.noHello++;
+      returnStats.lastOutcome = outcome;
+      const out = { outcome, url, ms: Date.now() - startedAt, bridgeId: s.bridgeId, peersOffered: s.peersOffered, sample: s.sample.slice() };
+      log('return-session-end', { n, url, outcome, ms: out.ms, peersOffered: out.peersOffered, sample: out.sample.length, bridge: s.bridgeId != null ? toHex(s.bridgeId).slice(0, 10) : null });
+      resolve(out);
+    };
+    s.finish = finish;
+
+    const held = (idBig) => { try { return webrtc.boundPeers().some((p) => p === idBig); } catch { return false; } };
+
+    const dial = () => {
+      if (s.ended || s.key || !s.reserved) return;
+      if (s.bridgeId != null && held(s.bridgeId)) return finish('already-held');
+      s.key = s.prefix + s.reserved;
+      // A bind that is a NEW identity fires onPeerBound; a bind the transport
+      // deduplicates against a channel it already held does not, so the
+      // identity table is polled as well.
+      s.offBound = webrtc.onPeerBound((nodeId, meshId) => { if (meshId === s.key) { s.bridgeId = nodeId; finish('bound'); } });
+      s.poll = setInterval(() => {
+        if (s.ended) return;
+        let nid = null; try { nid = webrtc.nodeIdFor(s.key) ?? null; } catch { nid = null; }
+        if (nid != null) { s.bridgeId = nid; finish('bound'); }
+        else if (s.bridgeId != null && held(s.bridgeId)) finish('already-held');
+      }, 200);
+      if (typeof s.poll?.unref === 'function') s.poll.unref();
+      log('return-session-dial', { n, handle: s.reserved });
+      Promise.resolve().then(() => mesh._initiateTo(s.key)).catch((err) => log('return-session-dial-threw', { err: String(err?.message || err).slice(0, 120) }));
+    };
+
+    let sock;
+    try { sock = new WSImpl(url); }
+    catch (err) { log('return-socket-create-failed', { err: String(err?.message || err).slice(0, 120) }); return finish('no-hello'); }
+    s.sock = sock;
+    s.timer = setTimeout(() => finish(s.welcomed ? 'hello' : 'no-hello'), timeoutMs);
+    if (typeof s.timer?.unref === 'function') s.timer.unref();
+
+    sock.addEventListener('error', (ev) => { log('return-socket-error', { err: String(ev?.message || ev?.error?.message || 'socket error').slice(0, 120) }); });
+    sock.addEventListener('open', () => {
+      if (s.ended) return;
+      s.open = true;
+      try {
+        sock.send(JSON.stringify({
+          type: 'client-hello', version: peerVersion || KERNEL_VERSION, wireVersion: WIRE_VERSION, kernelVersion: KERNEL_VERSION,
+          nodeId: localNodeIdHex, ...(meshRelay ? { capabilities: ['mesh-relay'] } : {}),
+        }));
+      } catch (err) { log('return-client-hello-failed', { err: String(err?.message || err).slice(0, 120) }); finish('no-hello'); }
+    });
+    sock.addEventListener('close', () => { s.open = false; if (!s.ended) finish(s.welcomed ? 'hello' : 'no-hello'); });
+    sock.addEventListener('message', (ev) => {
+      if (s.ended) return;
+      let frame;
+      try { frame = JSON.parse(ev.data, bigintReviver); } catch { return; }
+      if (!frame || typeof frame !== 'object') return;
+      if (frame.type === 'welcome') {
+        s.welcomed = true;
+        s.connId = typeof frame.connId === 'string' ? frame.connId : null;
+        s.nonce  = typeof frame.serverNonce === 'string' ? frame.serverNonce : null;
+        return;
+      }
+      if (frame.type === 'peer-list') {
+        if (s.reserved !== null || s.helloTimer) return;          // one list per session
+        const peers = Array.isArray(frame.peers) ? frame.peers : [];
+        s.peersOffered = peers.length;
+        s.sample = sanitizeGraduatedSample(frame.graduated);
+        const r = peers.find((x) => typeof x === 'string' && x.length <= 64 && x.startsWith(RESERVED_BRIDGE_ID_PREFIX));
+        if (!r) { log('return-session-no-reserved-handle', { n, peers: peers.length }); return finish('hello'); }
+        s.reserved = r;
+        // The bridge's hello follows its list. Wait for it briefly so a
+        // bridge this node already holds is recognised before any dial.
+        if (s.bridgeId != null) dial();
+        else { s.helloTimer = setTimeout(dial, helloWaitMs); if (typeof s.helloTimer?.unref === 'function') s.helloTimer.unref(); }
+        return;
+      }
+      if (frame.type === 'signal') {
+        if (s.key && typeof frame.from === 'string' && frame.from === s.reserved) {
+          try { mesh.onSignal(s.key, frame.payload); } catch (err) { log('return-signal-in-threw', { err: String(err?.message || err).slice(0, 120) }); }
+        }
+        return;                                                    // a signal from any other handle is not this session's
+      }
+      if (frame.type === 'axona' && frame.payload && frame.payload.k === 'ntf' && frame.payload.type === 'hello' && s.bridgeId == null && s.nonce) {
+        const cbv = cbvFromNonces(s.nonce, s.connId ?? '', 'bridge');
+        verifyAuthHello(frame.payload.body, { cbv }).then((res) => {
+          if (s.ended || !res?.ok) return;
+          try { s.bridgeId = fromHex(res.nodeId); } catch { return; }
+          if (s.reserved && !s.key) { clearTimeout(s.helloTimer); dial(); }
+        }).catch(() => { /* an unverifiable hello names nobody */ });
+      }
+    });
+  });
+  composite.bridgeReturnStats = () => ({ ...returnStats, running: returnSession ? { n: returnSession.n, url: returnSession.url } : null });
+
   /**
    * Ask the bridge to resend its admitted peer-list (task #332, facet 2).
    * The join-time peer-list is a one-shot; a peer whose WebRTC mesh later
