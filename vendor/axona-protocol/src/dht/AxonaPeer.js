@@ -370,6 +370,7 @@ export class AxonaPeer extends DHT {
       periodMs:    bridgeReturn.periodMs    ?? BRIDGE_RETURN_DEFAULTS.periodMs,
       sessionMs:   bridgeReturn.sessionMs   ?? BRIDGE_RETURN_DEFAULTS.sessionMs,
       trialBindMs: bridgeReturn.trialBindMs ?? 30_000,
+      maxCandidates: bridgeReturn.maxCandidates ?? BRIDGE_RETURN_DEFAULTS.maxCandidates,
       reserve:     bridgeReturn.reserve     ?? 2,
       decide:      typeof bridgeReturn.decide === 'function' ? bridgeReturn.decide : null,
       now:         typeof bridgeReturn.now === 'function' ? bridgeReturn.now : () => Date.now(),
@@ -380,6 +381,7 @@ export class AxonaPeer extends DHT {
       const c = this._brCfg;
       for (const k of ['periodMs', 'sessionMs', 'trialBindMs']) if (!(Number.isSafeInteger(c[k]) && c[k] > 0)) throw new TypeError(`AxonaPeer: bridgeReturn.${k} must be a positive integer`);
       if (!(Number.isSafeInteger(c.reserve) && c.reserve >= 0 && c.reserve <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.reserve must be an integer in 0..8');
+      if (!(Number.isSafeInteger(c.maxCandidates) && c.maxCandidates >= 1 && c.maxCandidates <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.maxCandidates must be an integer in 1..8');
     }
     /** Seeds are validated here: a seed that is not an address refuses construction. */
     this._brPlan = this._brCfg ? new BridgeReturnPlan({ seeds: bridgeReturn.seeds ?? [], firstBridgeUrl: bridgeReturn.firstBridgeUrl ?? null, periodMs: this._brCfg.periodMs }) : null;
@@ -880,6 +882,7 @@ export class AxonaPeer extends DHT {
       this._onNegotiationFailedUnsub = transport.onNegotiationFailed((peerBig, reason, inc) => {
         try {
           if (typeof peerBig !== 'bigint') return;
+          if (this._isReturnCandidate(peerBig)) { try { this._brTrial.onBound?.(false); } catch { /* trial ended */ } }   // 4.163.0: the return's candidate did not bind
           this._heldSrc.delete(peerBig);   // P3: the dial that carried this src is over
           // P3: a negotiation the kernel itself aborted for want of a path is
           // not a failure of the identity; its books were kept in _onNoPath.
@@ -2287,23 +2290,42 @@ export class AxonaPeer extends DHT {
     let bridgeUp = false;
     try { bridgeUp = bridgeId !== null && typeof t.isConnected === 'function' && t.isConnected(bridgeId) === true; } catch { bridgeUp = false; }
     if (!bridgeUp) return finish('hello');                               // no channel to carry an introduction
-    const now = c.now();
     let bound = []; try { bound = t.boundPeers?.() ?? []; } catch { bound = []; }
     const isHeld = (hex) => { try { const b = fromHex(hex); return node.synaptome.has(b) || bound.some((x) => x === b); } catch { return true; } };
-    const candHex = chooseExploratory(res.sample, { self: toHex(node.id), isHeld, recent: this._brRecent, now, rnd: c.rnd });
-    if (candHex === null) return finish('hello');
-    this._brRecent.add(candHex, now);
-    const cand = fromHex(candHex);
-    trial.cand = cand;
-    this._brVia.set(candHex, { via: bridgeId, exp: Date.now() + c.trialBindMs });
-    const boundP = new Promise((resolve) => { trial.onBound = resolve; });
-    let dial = 'skip';
-    try { dial = await this._considerCandidate(cand, 'bridge-return'); } catch { dial = 'failed'; }
-    if (dial !== 'held' && dial !== 'bound') return finish('hello');     // nothing went out
-    let timer = null;
-    const didBind = await Promise.race([boundP, new Promise((resolve) => { timer = setTimeout(() => resolve(false), c.trialBindMs); if (typeof timer?.unref === 'function') timer.unref(); })]);
-    clearTimeout(timer);
-    if (didBind !== true || this._brStopped) return finish('usable-sample');
+    // ONE NAME AT A TIME, in the bridge's order, up to maxCandidates, inside
+    // one bound. A bridge's registry names relays that left up to a day ago;
+    // a dial to one fails in well under a second (no path, or the offer is
+    // not sent), and the next name is tried. Only one candidate is ever in
+    // the reserved slot. The bound is shared: three dead names do not make
+    // three windows.
+    const deadline = Date.now() + c.trialBindMs;
+    const waitFor = (p) => { let timer = null; return Promise.race([p, new Promise((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); if (typeof timer?.unref === 'function') timer.unref(); })]).finally(() => clearTimeout(timer)); };
+    const tried = new Set();
+    let dialled = 0, didBind = false, cand = null;
+    for (let i = 0; i < c.maxCandidates && !didBind && !this._brStopped && Date.now() < deadline; i++) {
+      const candHex = chooseExploratory(res.sample, { self: toHex(node.id), isHeld: (h) => tried.has(h) || isHeld(h), recent: this._brRecent, now: c.now(), rnd: c.rnd, prefer: 'first' });
+      if (candHex === null) break;
+      tried.add(candHex);
+      this._brRecent.add(candHex, c.now());
+      cand = fromHex(candHex);
+      trial.cand = cand;
+      this._brVia.set(candHex, { via: bridgeId, exp: deadline });
+      const boundP = new Promise((resolve) => { trial.onBound = resolve; });
+      let dial = 'skip';
+      try { dial = await this._considerCandidate(cand, 'bridge-return'); } catch { dial = 'failed'; }
+      if (dial !== 'held' && dial !== 'bound') { this._brVia.delete(candHex); continue; }   // nothing went out for this name
+      dialled++;
+      if ((await waitFor(boundP)) === true) { didBind = true; break; }
+      this._brVia.delete(candHex);
+    }
+    if (!didBind || this._brStopped) {
+      if (dialled === 0) return finish('hello');
+      // Nothing bound. The channel to the bridge is held to the end of the
+      // bound all the same: while it is up the bridge can introduce this
+      // node to its own side, and that is half of what a return is for.
+      if (!this._brStopped) await waitFor(new Promise((resolve) => { trial.onBound = () => resolve(false); }));
+      return finish('usable-sample');
+    }
     // THE VERDICT. An introduction is a reason to try a peer; it is never
     // by itself a reason to retire one. So:
     //   * a FREE slot: the candidate is kept. Nobody is retired, so no
@@ -2658,6 +2680,9 @@ export class AxonaPeer extends DHT {
    * Answers are left alone: the offerer's own deadline governs that side.
    */
   _onNoPath(toBig, toHexId, signal, why) {
+    // 4.163.0: an offer to the bridge return's candidate that found no path
+    // ends that name's turn at once; the trial tries the next one.
+    if (signal?.kind === 'sdp-offer' && this._isReturnCandidate(toBig)) { try { this._brTrial.onBound?.(false); } catch { /* trial ended */ } }
     if (!this._noPathOn()) return;
     if (!signal || signal.kind !== 'sdp-offer') { if (signal?.kind === 'sdp-answer') this._noPathStats.answersSkipped++; return; }
     const t = this._node?.transport;

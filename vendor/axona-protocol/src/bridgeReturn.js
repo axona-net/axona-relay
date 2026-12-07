@@ -37,6 +37,7 @@ export const BRIDGE_RETURN_DEFAULTS = Object.freeze({
   sessionMs:       15 * 1000,           // 5.2: the whole session's bound
   maxDials:        2,                   // 5.2: the pick, then at most the first bridge
   cooldownCeilMs:  6 * 60 * 60 * 1000,  // 5.5
+  maxCandidates:   3,                   // names tried in one return, one at a time, until one binds
   recentMax:       64,                  // 5.6: bounded set of recent attempts
   recentTtlMs:     6 * 60 * 60 * 1000,
   skewMs:          5 * 60 * 1000,       // 5.4: a timestamp this far ahead is refused
@@ -173,7 +174,7 @@ export class RecentAttempts {
  * reserved bridge handle, not recently tried. `null` when the sample has
  * none; the session then ends with an empty-sample outcome, not a dial.
  */
-export function chooseExploratory(sample, { self = null, isHeld = () => false, recent = null, now = Date.now(), rnd = Math.random } = {}) {
+export function chooseExploratory(sample, { self = null, isHeld = () => false, recent = null, now = Date.now(), rnd = Math.random, prefer = 'random' } = {}) {
   if (!Array.isArray(sample)) return null;
   const seen = new Set();
   const ok = [];
@@ -188,6 +189,13 @@ export function chooseExploratory(sample, { self = null, isHeld = () => false, r
     ok.push(id);
   }
   if (ok.length === 0) return null;
+  // prefer 'first': the bridge's own order. A bridge that knows which of its
+  // names are live puts them first (2.197.0: the peers it holds a channel to,
+  // then its registry, whose ids may have left up to a day ago). The bridge
+  // already draws each list at random, so taking the first eligible entry is
+  // still a random draw among the live names, and it never picks a registry
+  // id while a live one is offered.
+  if (prefer === 'first') return ok[0];
   const r = rnd();
   if (!(r >= 0 && r < 1)) throw new RangeError('bridgeReturn.chooseExploratory: rnd() must be in [0, 1)');
   return ok[Math.floor(r * ok.length)];
