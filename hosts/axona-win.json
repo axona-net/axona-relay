@@ -35,6 +35,7 @@
       "CUTOVER": "1",
       "RETURN_ROUTE": "1",
       "SIGNAL_RETURN_ROUTE": "1",
+      "RELAY_BRIDGE_RETURN_SEEDS": "wss://bridge.axona.net,wss://bridge-west.axona.net",
       "ATTACH_ECHO": "1",
       "VERIFY_WALK": "1",
       "HINT_REFRESH": "1",
