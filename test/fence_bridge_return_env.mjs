@@ -51,5 +51,16 @@ console.log('fence_bridge_return_env');
   for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
   Object.assign(process.env, saved);
 }
+{
+  // 0.211.0 the standing bridge's setting
+  const k = bridgeReturnFromEnv({ RELAY_BRIDGE_RETURN_KEEP: '3' }, A);
+  check('E1 RELAY_BRIDGE_RETURN_KEEP sets keepOneIn', k && k.keepOneIn === 3);
+  check('E2 unset, the kernel default rules (no keepOneIn passed)', !('keepOneIn' in bridgeReturnFromEnv({}, A)));
+  check('E3 0 is accepted (no relay keeps a bridge)', bridgeReturnFromEnv({ RELAY_BRIDGE_RETURN_KEEP: '0' }, A).keepOneIn === 0);
+  let threw = 0; for (const bad of ['-1', 'six', '5000', '1.5']) { try { bridgeReturnFromEnv({ RELAY_BRIDGE_RETURN_KEEP: bad }, A); } catch { threw++; } }
+  check('E4 a malformed value refuses the start', threw === 4, String(threw));
+  const d = buildHealthDump({}, { bridgeReturn: { armed: true, running: false, keepOneIn: 6, standing: 1, stats: { sessions: 2, outcomes: {} } } });
+  check('E5 the health dump carries keepOneIn and the standing count', d.bridgeReturn.keepOneIn === 6 && d.bridgeReturn.standing === 1);
+}
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

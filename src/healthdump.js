@@ -73,6 +73,8 @@ export function buildHealthDump(h, extra = null) {
     armed: br.armed === true, running: br.running === true, fillCap: br.fillCap ?? null, periodMs: br.periodMs ?? null,
     sessions: br.stats?.sessions ?? null, skippedOverlap: br.stats?.skippedOverlap ?? null,
     outcomes: br.stats?.outcomes ?? null, cooling: Array.isArray(br.plan?.cooling) ? br.plan.cooling.length : null,
+    // 0.211.0 (kernel 4.166.0): the standing bridge. null on an older kernel.
+    keepOneIn: br.keepOneIn ?? null, standing: br.standing ?? null,
   } : null;
 
   return {

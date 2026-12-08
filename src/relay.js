@@ -188,6 +188,13 @@ export function bridgeReturnFromEnv(env = process.env, bridgeUrl = null) {
     if (!/^[0-9]+$/.test(p) || Number(p) < 10_000) throw new Error(`RELAY_BRIDGE_RETURN_PERIOD_MS: must be an integer of at least 10000, got ${JSON.stringify(p)}`);
     out.periodMs = Number(p);
   }
+  // 0.211.0 (kernel 4.166.0, the standing bridge): about one relay in N keeps
+  // the bridge it returned to. Unset = the kernel's default (6). 0 = none.
+  if (env.RELAY_BRIDGE_RETURN_KEEP != null && env.RELAY_BRIDGE_RETURN_KEEP !== '') {
+    const k = env.RELAY_BRIDGE_RETURN_KEEP;
+    if (!/^[0-9]+$/.test(k) || Number(k) > 4096) throw new Error(`RELAY_BRIDGE_RETURN_KEEP: must be an integer from 0 to 4096, got ${JSON.stringify(k)}`);
+    out.keepOneIn = Number(k);
+  }
   if (out.seeds.length === 0 && out.firstBridgeUrl === null) return null;
   return out;
 }

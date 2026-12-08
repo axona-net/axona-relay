@@ -44,7 +44,7 @@ import { Subscription }   from './Subscription.js';
 import { clz264, toHex, fromHex, isHexId, extractS2Prefix, asId, BAD_ID_CODE } from '../utils/hexid.js';
 import { buildPresenceRecord, verifyPresenceRecord } from './presence.js';
 import { AttemptGuard, DeficitBackoff, identitySuffix } from './attemptGuard.js';
-import { BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, BridgeReturnPlan, RecentAttempts, chooseExploratory, ReturnStats } from '../bridgeReturn.js';
+import { BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, BridgeReturnPlan, RecentAttempts, chooseExploratory, ReturnStats, keepsBridge } from '../bridgeReturn.js';
 import { resolveTopic, deriveTopicId, deriveTopicIdBig } from '../pubsub/post.js';
 
 /**
@@ -371,6 +371,7 @@ export class AxonaPeer extends DHT {
       sessionMs:   bridgeReturn.sessionMs   ?? BRIDGE_RETURN_DEFAULTS.sessionMs,
       trialBindMs: bridgeReturn.trialBindMs ?? 30_000,
       maxCandidates: bridgeReturn.maxCandidates ?? BRIDGE_RETURN_DEFAULTS.maxCandidates,
+      keepOneIn:   bridgeReturn.keepOneIn   ?? BRIDGE_RETURN_DEFAULTS.keepOneIn,   // 4.166.0: the standing bridge (bridgeReturn.js keepsBridge)
       reserve:     bridgeReturn.reserve     ?? 2,
       decide:      typeof bridgeReturn.decide === 'function' ? bridgeReturn.decide : null,
       now:         typeof bridgeReturn.now === 'function' ? bridgeReturn.now : () => Date.now(),
@@ -382,12 +383,14 @@ export class AxonaPeer extends DHT {
       for (const k of ['periodMs', 'sessionMs', 'trialBindMs']) if (!(Number.isSafeInteger(c[k]) && c[k] > 0)) throw new TypeError(`AxonaPeer: bridgeReturn.${k} must be a positive integer`);
       if (!(Number.isSafeInteger(c.reserve) && c.reserve >= 0 && c.reserve <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.reserve must be an integer in 0..8');
       if (!(Number.isSafeInteger(c.maxCandidates) && c.maxCandidates >= 1 && c.maxCandidates <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.maxCandidates must be an integer in 1..8');
+      if (!(Number.isSafeInteger(c.keepOneIn) && c.keepOneIn >= 0 && c.keepOneIn <= 4096)) throw new TypeError('AxonaPeer: bridgeReturn.keepOneIn must be an integer in 0..4096');
     }
     /** Seeds are validated here: a seed that is not an address refuses construction. */
     this._brPlan = this._brCfg ? new BridgeReturnPlan({ seeds: bridgeReturn.seeds ?? [], firstBridgeUrl: bridgeReturn.firstBridgeUrl ?? null, periodMs: this._brCfg.periodMs }) : null;
     this._brRecent = this._brCfg ? new RecentAttempts() : null;
     this._brStats  = this._brCfg ? new ReturnStats() : null;
     this._brTrial = null; this._brRunning = false; this._brTimer = null; this._brStopped = false;
+    this._brStanding = new Set();   // 4.166.0: bridges this node keeps after a return (keepsBridge)
     this._brOrigin = null; this._brPhase = null;
     /** candidate hex → { via: bigint, exp } — the bridge that named it carries the offer (v0.1 item 3, this one case). */
     this._brVia = new Map();
@@ -2279,12 +2282,21 @@ export class AxonaPeer extends DHT {
     const finish = (outcome) => {
       trial.done = true;
       if (trial.cand !== null) this._brVia.delete(toHex(trial.cand).toLowerCase());
-      // The channel to the bridge was opened for this return and is given
-      // back with it; a channel this node already held is not touched.
-      if (trial.opened && bridgeId !== null) this._brRelease(bridgeId);
+      // The channel to the bridge was opened for this return. 4.166.0: a
+      // KEEPER of this bridge keeps it as a standing peer, so the bridge
+      // always holds meshed nodes and can carry an offer into the mesh; every
+      // other node gives it back, as before. A channel this node already held
+      // is not touched. A keeper whose bridge is no longer in its table (the
+      // channel died inside the trial) keeps nothing.
+      let kept = false;
+      if (trial.opened && bridgeId !== null) {
+        for (const b of [...this._brStanding]) if (!node.synaptome.has(b)) this._brStanding.delete(b);   // a bridge that left
+        if (keepsBridge(node.id, bridgeId, c.keepOneIn) && node.synaptome.has(bridgeId)) { this._brStanding.add(bridgeId); kept = true; }
+        else this._brRelease(bridgeId);
+      }
       if (this._brTrial === trial) this._brTrial = null;
       S.end(outcome);
-      this._emitLog?.('info', 'bridge-return', { outcome, url, session: res.outcome, sample: Array.isArray(res.sample) ? res.sample.length : 0, cand: trial.cand !== null ? toHex(trial.cand).slice(0, 10) : null });
+      this._emitLog?.('info', 'bridge-return', { outcome, url, session: res.outcome, sample: Array.isArray(res.sample) ? res.sample.length : 0, cand: trial.cand !== null ? toHex(trial.cand).slice(0, 10) : null, kept });
       return outcome;
     };
     let bridgeUp = false;
@@ -2377,6 +2389,7 @@ export class AxonaPeer extends DHT {
     if (!this._brCfg) return null;
     const now = this._brCfg.now();
     return { armed: this._bridgeReturnArmed(), running: this._brRunning, reserve: this._brCfg.reserve, periodMs: this._brCfg.periodMs, phaseMs: this._brPhase,
+             keepOneIn: this._brCfg.keepOneIn, standing: [...this._brStanding].filter((b) => this._node.synaptome.has(b)).length,
              fillCap: this._fillCap(), plan: this._brPlan.snapshot(now), stats: this._brStats.snapshot(), recent: this._brRecent.size };
   }
 
@@ -3994,7 +4007,8 @@ export class AxonaPeer extends DHT {
     for (const e of entries) {
       const near = nearKeys.has(e.key);
       const band = (counts.get(groupOf(e.big)) ?? 0) <= cfg.sparseFloor;
-      const service = (bridge !== null && e.big === bridge) || (returnBridge !== null && e.big === returnBridge);
+      const service = (bridge !== null && e.big === bridge) || (returnBridge !== null && e.big === returnBridge)
+        || this._brStanding.has(e.big);   // 4.166.0: a standing bridge is on service duty while it is held
       let duty = false;
       if (am && typeof am.obligationsOf === 'function') {
         try { duty = am.obligationsOf(toHex(e.big).toLowerCase()).length > 0; } catch { duty = true; }   // cannot say → held

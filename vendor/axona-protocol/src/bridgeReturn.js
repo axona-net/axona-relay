@@ -38,6 +38,7 @@ export const BRIDGE_RETURN_DEFAULTS = Object.freeze({
   maxDials:        2,                   // 5.2: the pick, then at most the first bridge
   cooldownCeilMs:  6 * 60 * 60 * 1000,  // 5.5
   maxCandidates:   3,                   // names tried in one return, one at a time, until one binds
+  keepOneIn:       6,                   // 4.166.0: about one node in this many keeps the bridge it returned to (0 = none, 1 = every node)
   recentMax:       64,                  // 5.6: bounded set of recent attempts
   recentTtlMs:     6 * 60 * 60 * 1000,
   skewMs:          5 * 60 * 1000,       // 5.4: a timestamp this far ahead is refused
@@ -46,6 +47,36 @@ export const BRIDGE_RETURN_DEFAULTS = Object.freeze({
 });
 
 const isPosInt = (v) => Number.isSafeInteger(v) && v > 0;
+
+/**
+ * 4.166.0 THE STANDING BRIDGE (David 2026-12-08: "A node should check in with
+ * a bridge on a regular basis no matter how many connections they have").
+ *
+ * A return used to give the bridge's channel back when it ended. After a
+ * bridge restarted, no meshed node held it: the bridge could not carry an
+ * offer into the mesh, and a newcomer at its door was handed the other
+ * newcomers. On 2026-12-08 that stood for hours beside a relay mesh that was
+ * whole, with every relay returning every 20 minutes.
+ *
+ * Now about one node in `keepOneIn` KEEPS the bridge it returned to. The
+ * choice is a pure function of the two ids: no coordination, the same answer
+ * at every return, and a different set of keepers for each bridge. A bridge
+ * that restarts has a new id or no channel, and the next return of each of
+ * its keepers puts the channel back.
+ *
+ * NOT a role and NOT routing: the bridge is one more peer in the table.
+ */
+export function keepsBridge(selfBig, bridgeBig, keepOneIn = BRIDGE_RETURN_DEFAULTS.keepOneIn) {
+  if (typeof selfBig !== 'bigint' || typeof bridgeBig !== 'bigint') return false;
+  if (!Number.isSafeInteger(keepOneIn) || keepOneIn <= 0) return false;
+  if (keepOneIn === 1) return true;
+  // Mix the two ids' low 64 bits, then fold: ids are hashes, the mix keeps one
+  // node from being a keeper of every bridge.
+  const m = 0xffffffffffffffffn;
+  let x = ((selfBig & m) * 0x9e3779b97f4a7c15n + (bridgeBig & m)) & m;
+  x ^= x >> 31n; x = (x * 0xbf58476d1ce4e5b9n) & m; x ^= x >> 29n;
+  return (x % BigInt(keepOneIn)) === 0n;
+}
 const isWss = (u) => typeof u === 'string' && /^wss?:\/\/[^\s]+$/.test(u);
 
 /** One phase per node, uniform over the period, drawn ONCE and kept. */
