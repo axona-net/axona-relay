@@ -4442,7 +4442,7 @@ export class AxonaPeer extends DHT {
   async pub(topic, message, opts = {}) {
     const desc = await this._resolveTopicOrThrow(topic, 'pub');
     const am   = this._requireAxonaManager('pub');
-    await this._assertRegionPopulated(am, desc.topicIdBig, PublishError, 'pub');   // REGION ROLES (default off)
+    await this._assertRegionPopulated(am, desc.topicIdBig, PublishError, 'pub');   // REGION ROLES (default on since 4.165.0)
 
     // Signer (design v0.3 §5/§6): opts.signWith is an AUTHOR identity, or the
     // ANONYMOUS sentinel for a deliberately unsigned publish. There is NO default
@@ -4661,7 +4661,7 @@ export class AxonaPeer extends DHT {
     const desc       = await this._resolveReadTopic(topic, 'sub');
     const am         = this._requireAxonaManager('sub');
     const topicIdBig = desc.topicIdBig;
-    await this._assertRegionPopulated(am, topicIdBig, SubscribeError, 'sub');   // REGION ROLES (default off)
+    await this._assertRegionPopulated(am, topicIdBig, SubscribeError, 'sub');   // REGION ROLES (default on since 4.165.0)
 
     // Apply `since` mode by seeding AxonaManager's per-topic lastSeenTs
     // BEFORE the subscribe call.  AxonaManager passes lastSeenTs in the

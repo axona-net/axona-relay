@@ -11,7 +11,10 @@
 // Design and the three council reads: axona-docs design/same-region-role-rule.md
 // (c07a204). This REVERSES invariant I-16 for roles and keeps it for routing.
 //
-// DEFAULT OFF (option regionRoles; null = env REGION_ROLES). Unarmed, every
+// DEFAULT ON since 4.165.0 (David 2026-12-08: "arm the rule in production and
+// testnet"). Option regionRoles; null = env REGION_ROLES, and an unset env is
+// ON, so a browser, which has no env, is armed. regionRoles:false or
+// REGION_ROLES=0 turns it off. Until 4.165.0 it was default off. Unarmed, every
 // method here answers as 4.137.0 did and nothing in the kernel compares regions.
 //
 // THE SHAPE (Orion ef78e8c7, Aster cd1da075):

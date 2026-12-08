@@ -131,7 +131,7 @@ export class AxonaManager {
     killProofs = null,             // 4.131.0: carry + retain the author's signed kill proof with every tombstone (DEFAULT-ON; null = env KILL_PROOFS, default 1)
     frameRegistry = false,         // REF-1.1 S2: DEFAULT-OFF Boundary-1 frame-contract registry (shadow-wraps the 19 routed handlers; observe-only; byte-identical flag-off)
     replicateDelta = null,         // 4.160.0 (David 2026-11-20): eager cohort replicate sends only messages newer than each replica's last credited push. DEFAULT OFF; null = env REPLICATE_DELTA
-    regionRoles = null,            // David 2026-11-13: a role goes only to a node in the topic's region (regionRoles.js). DEFAULT OFF; null = env REGION_ROLES
+    regionRoles = null,            // David 2026-11-13: a role goes only to a node in the topic's region (regionRoles.js). DEFAULT ON since 4.165.0 (David 2026-12-08: "arm the rule in production and testnet"); regionRoles:false or REGION_ROLES=0 turns it off; null = env REGION_ROLES
     cutover = null,
     hintRefresh = null,            // Closer-Born v0.6 3d hint refresh (David 2026-11-03): DEFAULT OFF; null = env HINT_REFRESH
     replicaInherit = null,         // Closer-Born v0.6 3c (David 2026-11-03 "go ahead with 3c"): DEFAULT OFF; null = env REPLICA_INHERIT
@@ -428,7 +428,7 @@ export class AxonaManager {
     this._replicaInherit  = !!(replicaInherit ?? envNum('REPLICA_INHERIT', 0));
     // REGION ROLES (regionRoles.js; David 2026-11-13): a role goes only to a node
     // in the topic's region. Routing is untouched. Reverses I-16 for roles.
-    this._regionRoles     = !!(regionRoles ?? envNum('REGION_ROLES', 0));
+    this._regionRoles     = !!(regionRoles ?? envNum('REGION_ROLES', 1));
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.
     this._successorGate   = !!(successorGate ?? envNum('SUCCESSOR_GATE', 0));
