@@ -143,7 +143,29 @@ export class BridgeReturnPlan {
    *     the fallback when it is not cooling;
    *   - no other seed usable → the first bridge alone, when it is not cooling.
    */
-  pick(now, rnd = Math.random) {
+  pick(now, rnd = Math.random, { held = null } = {}) {
+    // 4.167.0 A BRIDGE THIS NODE HAS LOST COMES FIRST (David 2026-12-08 "A node
+    // should check in with a bridge on a regular basis"). The rule below never
+    // picks the first bridge while another seed answers: it was written when a
+    // node's first bridge was assumed held. On 2026-12-08 all 48 production
+    // relays had the east bridge as their first bridge; it restarted, every
+    // relay kept returning to the WEST bridge, and nobody went back to east.
+    // The testnet run of 4.166.0 showed the same: three relays whose first
+    // bridge restarted returned five times each to the other one.
+    // With `held(url)` (does this node hold the bridge at that address now?),
+    // a bridge that is NOT held is picked before any that is, the first bridge
+    // included. When every bridge is held the old rule stands.
+    if (typeof held === 'function') {
+      const all = [...new Set([...(this._first != null ? [this._first] : []), ...this._seeds])].filter((u) => !this.isCooling(u, now));
+      const lost = all.filter((u) => { try { return held(u) !== true; } catch { return true; } });
+      if (lost.length > 0) {
+        const r0 = rnd();
+        if (!(r0 >= 0 && r0 < 1)) throw new RangeError('BridgeReturnPlan.pick: rnd() must be in [0, 1)');
+        const chosen = lost[Math.floor(r0 * lost.length)];
+        const fb = lost.find((u) => u !== chosen) ?? all.find((u) => u !== chosen);
+        return fb !== undefined ? [chosen, fb] : [chosen];
+      }
+    }
     const others = this._seeds.filter((u) => u !== this._first && !this.isCooling(u, now));
     const firstOk = this._first != null && !this.isCooling(this._first, now);
     if (others.length === 0) return firstOk ? [this._first] : [];
