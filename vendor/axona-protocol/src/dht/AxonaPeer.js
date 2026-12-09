@@ -366,6 +366,18 @@ export class AxonaPeer extends DHT {
     //                   slot is kept without it; with no free slot and no
     //                   `decide` it is released (5.6).
     //   now, rnd, phaseMs — injected by fences
+    // 4.168.0 EVERY NODE CHECKS IN (David 2026-12-08: "All nodes should
+    // participate in checking in regularly"). Until now only a caller that
+    // passed `bridgeReturn` returned to a bridge, and only the relay did: a
+    // browser tab, the portal and every app built on connect() never did. A
+    // node whose transport names its first bridge and can run a return session
+    // is now armed with that bridge as its one address. `bridgeReturn: false`
+    // turns it off. A transport with no bridge (the simulator, mesh-only) is
+    // not armed, as before.
+    if (bridgeReturn === undefined || bridgeReturn === null) {
+      let u = null; try { u = transport?.bridgeUrl ?? null; } catch { u = null; }
+      if (typeof u === 'string' && /^wss?:\/\/[^\s]+$/.test(u) && typeof transport?.bridgeReturn === 'function') bridgeReturn = { firstBridgeUrl: u };
+    }
     this._brCfg = (bridgeReturn && typeof bridgeReturn === 'object') ? {
       periodMs:    bridgeReturn.periodMs    ?? BRIDGE_RETURN_DEFAULTS.periodMs,
       sessionMs:   bridgeReturn.sessionMs   ?? BRIDGE_RETURN_DEFAULTS.sessionMs,

@@ -1579,6 +1579,10 @@ export function webTransport({
 
   // ── v2.1 observability surface ───────────────────────────────────
   // Current bridge connection state (see setBridgeState transitions).
+  // 4.168.0: the address of this node's first bridge, for the periodic return
+  // (AxonaPeer arms it from here when the caller gave no bridgeReturn option).
+  // A mesh-only transport has no bridge and says null.
+  Object.defineProperty(composite, 'bridgeUrl', { get() { return (typeof bridgeUrl === 'string' && bridgeUrl !== 'ws://mesh-only.invalid') ? bridgeUrl : null; } });
   Object.defineProperty(composite, 'bridgeState', { get() { return bridgeState; } });
   // Last `welcome` frame: { connId, version, kernelVersion, turn } or null.
   Object.defineProperty(composite, 'bridgeInfo',  { get() { return bridgeInfo; } });

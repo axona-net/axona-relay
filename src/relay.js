@@ -351,7 +351,9 @@ export function createRelay({ bridgeUrl, identity, region, onLog = () => {},
     ...(armGate ? { admissionGate: armGate } : {}),
     ...(armGuard ? { attemptGuard: armGuard } : {}),
     ...(armPresence ? { presence: armPresence } : {}),
-    ...(bridgeReturn ? { bridgeReturn } : {}) });
+    // 0.213.0 (kernel 4.168.0): the kernel now arms the return by itself when
+    // it is given no option, so OFF must be said: RELAY_BRIDGE_RETURN=0 passes false.
+    bridgeReturn: bridgeReturn ?? false });
   onLog('info', 'bridge-return-config', bridgeReturn
     ? { armed: peer._bridgeReturnArmed?.() === true, seeds: bridgeReturn.seeds.length, first: bridgeReturn.firstBridgeUrl !== null, periodMs: peer.bridgeReturnStatus?.()?.periodMs ?? null, fillCap: peer.bridgeReturnStatus?.()?.fillCap ?? null }
     : { armed: false });
