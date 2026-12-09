@@ -160,6 +160,9 @@ export {
   haversineKm,
 } from './bridgeDirectory.js';
 
+// 4.164.0: the frame on the wire is the publish limit (64 KiB, UTF-8 bytes).
+export { WIRE_FRAME_CEILING, WIRE_FRAME_RESERVE, WIRE_BODY_MAX, WIRE_FRAME_TARGET, WIRE_PACK_BODY, utf8Bytes, wireBodyBytes, wireStringBytes, wireEntryBytes, packWireParts } from './transport/wire.js';
+
 // 4.163.0: the policy of the periodic bridge return (Bridge-Return v0.4, item 5).
 export {
   BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, entryTimestampOk,

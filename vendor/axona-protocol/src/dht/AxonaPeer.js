@@ -57,7 +57,8 @@ export const ANONYMOUS = Symbol.for('axona.publish.anonymous');
 import { buildEnvelope }  from '../pubsub/envelope.js';
 import { buildKill }      from '../pubsub/kill.js';
 import { buildTouch }     from '../pubsub/touch.js';
-import { AxonaManager, MAX_PUBLISH_BYTES, MAX_RELIABLE_PUBLISH_BYTES } from '../pubsub/AxonaManager.js';
+import { AxonaManager, MAX_PUBLISH_BYTES } from '../pubsub/AxonaManager.js';
+import { wireBodyBytes, WIRE_BODY_MAX, WIRE_FRAME_CEILING, WIRE_FRAME_RESERVE } from '../transport/wire.js';
 import { metricTopic, isMetricTopicName, dataTopicIdOf } from '../pubsub/metrics.js';
 import { authorClassTopic, buildAuthorClass, verifyAuthorClass } from '../pubsub/authorClass.js';
 import { AxonaError, PublishError, SubscribeError, KillError, TouchError, PullError, MetricsError, ErrorCodes } from '../errors.js';
@@ -553,7 +554,11 @@ export class AxonaPeer extends DHT {
     // path → default the per-publish limit to the WebRTC-interop floor (16 KiB),
     // never above the absolute ingress cap. Override only for controlled,
     // known-homogeneous deployments (e.g. node-only relay fleets).
-    this._maxPublishBytes = Math.min(maxPublishBytes ?? MAX_RELIABLE_PUBLISH_BYTES, MAX_PUBLISH_BYTES);
+    // 4.164.0: the publish limit is the FRAME (wire.js WIRE_FRAME_CEILING), checked
+    // in peer.pub. `maxPublishBytes` is now only an app's own TIGHTER cap on the
+    // envelope's length; unset means no cap beyond the frame. It cannot raise
+    // the frame limit.
+    this._maxPublishBytes = maxPublishBytes == null ? null : Math.min(maxPublishBytes, MAX_PUBLISH_BYTES);
 
     // Phase 5d (kernel cleanup): engine is optional now.  A peer can
     // be constructed against:
@@ -4540,10 +4545,25 @@ export class AxonaPeer extends DHT {
         `peer.pub: message is not JSON-serializable (${cause.message})`,
         { cause, context: { topic: desc.name } });
     }
-    if (json.length > this._maxPublishBytes) {
+    // 4.164.0 THE FRAME IS THE LIMIT. The envelope rides inside a routed frame
+    // as a JSON string value, so its quotes and backslashes are escaped again
+    // and non-Latin text costs up to three bytes a unit. Measure what it will
+    // cost on the wire, in UTF-8 bytes, and keep WIRE_FRAME_RESERVE for the
+    // frame's own fields. Before 4.164.0 this compared `json.length` with 15 KiB:
+    // a count of 16-bit units taken BEFORE the nesting, which let a legal publish
+    // leave at about twice its checked size.
+    const bodyBytes = wireBodyBytes(json);
+    if (bodyBytes > WIRE_BODY_MAX) {
       throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
-        `peer.pub: enveloped message ${json.length}B exceeds the reliable-delivery limit ${this._maxPublishBytes}B ` +
-        `(WebRTC-interoperable floor). Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        `peer.pub: this message costs ${bodyBytes} bytes inside a frame; the limit is ${WIRE_BODY_MAX} ` +
+        `(a ${WIRE_FRAME_CEILING}-byte frame on the wire, less ${WIRE_FRAME_RESERVE} for routing fields). ` +
+        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        { context: { topic: desc.name, size: json.length, bodyBytes, max: WIRE_BODY_MAX, frameCeiling: WIRE_FRAME_CEILING } });
+    }
+    if (this._maxPublishBytes != null && json.length > this._maxPublishBytes) {
+      throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
+        `peer.pub: enveloped message ${json.length}B exceeds this app's own limit ${this._maxPublishBytes}B (maxPublishBytes). ` +
+        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
         { context: { topic: desc.name, size: json.length, max: this._maxPublishBytes } });
     }
 

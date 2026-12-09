@@ -9,8 +9,11 @@
 // ── Inbound caps (D-1: bound attacker-controlled payloads) ──────────────
 // Re-exported via AxonaManager.js unchanged — AxonaPeer and std/chunk import
 // these as the publish-size contract; independent of the pub/sub mechanism.
-export const MAX_PUBLISH_BYTES = 256 * 1024;         // absolute hard ceiling (chars)
-export const MAX_RELIABLE_PUBLISH_BYTES = 15 * 1024; // WebRTC-interop reliable floor (O-5)
+export const MAX_PUBLISH_BYTES = 256 * 1024;         // clamp on an app's own maxPublishBytes option (chars); NOT the publish limit since 4.164.0
+// 4.164.0: no longer the default publish limit. peer.pub's limit is the frame on
+// the wire (transport/wire.js WIRE_FRAME_CEILING, 64 KiB, UTF-8 bytes). This
+// stays exported as the chunk helper's default chunk size (std/chunk.js).
+export const MAX_RELIABLE_PUBLISH_BYTES = 15 * 1024;
 
 // Region is a PLACEMENT HINT ONLY (the S2 high byte folded into every id for
 // routing locality). It is never an eligibility predicate: no code compares

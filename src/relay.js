@@ -154,6 +154,7 @@ export const MESH_INFO_EVENTS = new Set([
   // 0.208.0: the bridge return's session, one start and one end per return.
   // None of these names matches the relay's INTERESTING pattern.
   'return-session-start', 'return-session-end', 'return-session-dial', 'return-session-no-reserved-handle',
+  'frame-over-ceiling',   // 0.214.0 / kernel 4.169.0: a frame sent over the 64 KiB wire ceiling, by kind, at most once a minute each
   'return-socket-error', 'return-socket-create-failed', 'return-client-hello-failed',
 ]);
 

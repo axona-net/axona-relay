@@ -1470,6 +1470,7 @@ export const repairPlaneMethods = {
     if (typeof this.dht.findKClosest !== 'function') return;
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     this._handoffAcked = new Set();
+    this._handoffXfer = new Map();          // 4.164.0: cut handoffs out, by topic (syncEngine._syncPush)
 
     // Phase A — resolve heirs, PARALLEL with bounded concurrency. This used to
     // be one topic at a time — one iterative network lookup each — so a burst
@@ -1658,12 +1659,20 @@ export const repairPlaneMethods = {
       // (same evidence-not-time shape as leave()'s drain stall clock).
       const windowMs = Math.min(HANDOFF_ACK_MAX_MS,
         HANDOFF_ACK_MS + HANDOFF_ACK_PER_TOPIC_MS * unacked().length);
-      const deadline = Date.now() + windowMs;
-      let lastAckCount = this._handoffAcked.size, lastProgressAt = Date.now();
+      let deadline = Date.now() + windowMs;
+      const hardDeadline = Date.now() + HANDOFF_ACK_MAX_MS;
+      // WF-2 (Orion d44026ba): a cut handoff acks part by part. An acked part
+      // is progress; counting whole topics only called a 20-part transfer
+      // stalled at 700 ms while its parts were still being acked. The round's
+      // window was sized for one frame per topic, so a part acked also moves
+      // the round's end one base window on, never past the per-round cap.
+      let lastAckCount = this._handoffAcked.size, lastPart = this._handoffPartProgress ?? 0, lastProgressAt = Date.now();
       while (Date.now() < deadline && unacked().length) {
         await sleep(25);
-        if (this._handoffAcked.size > lastAckCount) {
-          lastAckCount = this._handoffAcked.size; lastProgressAt = Date.now();
+        const partNow = this._handoffPartProgress ?? 0;
+        if (partNow > lastPart) deadline = Math.min(hardDeadline, Math.max(deadline, Date.now() + HANDOFF_ACK_MS));
+        if (this._handoffAcked.size > lastAckCount || partNow > lastPart) {
+          lastAckCount = this._handoffAcked.size; lastPart = partNow; lastProgressAt = Date.now();
         } else if (Date.now() - lastProgressAt >= HANDOFF_ACK_MS) break;
       }
     }
@@ -1687,6 +1696,7 @@ export const repairPlaneMethods = {
     // alt-less topics get the honest warn (nothing routable exists to hold the
     // history — same terminal case as 4.22.1).
     const leftovers = jobs.filter(j => !this._handoffAcked.has(j.key));
+    const lastPushes = [];   // WF-2: the fallback's parts must leave before the channels close
     for (const j of leftovers) {
       const target = (j.alt !== null && j.alt !== j.heir) ? j.alt : j.heir;
       this._log('warn', 'handoff-unacked',
@@ -1703,9 +1713,14 @@ export const repairPlaneMethods = {
       // Same unhandled-rejection absorption. This last-gasp fallback makes no claim
       // on the result — nothing follows it — so semantics are unchanged.
       try {
-        Promise.resolve(this._syncPush(target, j.t, j.role, policy)).catch(() => {});
+        lastPushes.push(Promise.resolve(this._syncPush(target, j.t, j.role, policy)).catch(() => {}));
       } catch { /* best-effort */ }
     }
+    // WF-2 (Orion d44026ba): a cut push sends its parts one after another. This
+    // returned at once, leave() said peer-leaving and stopped the transport, and
+    // parts 2..N of the last copy never left. Wait for them; leave() bounds the
+    // whole handoff with its own race.
+    if (lastPushes.length) await Promise.allSettled(lastPushes);
     this._handoffInFlight = null;
   },
 

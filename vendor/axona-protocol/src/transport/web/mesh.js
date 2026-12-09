@@ -210,7 +210,7 @@ function extractFingerprint(sdp) {
 // BigInt-aware JSON codec — shared by every channel so the wire
 // format stays consistent across WebRTC data channels and the bridge
 // WebSocket.
-import { bigintReplacer, bigintReviver } from '../wire.js';
+import { bigintReplacer, bigintReviver, utf8Bytes, WIRE_FRAME_CEILING } from '../wire.js';
 // Bounded mesh degree (4.95.0) — the pure choice of which channel to release.
 import { selectMeshRetire } from './mesh_degree.js';
 import { ChannelLedger } from './channel_ledger.js';
@@ -664,7 +664,58 @@ export class MeshManager {
     // node IDs through req/res/ntf bodies; native JSON.stringify
     // throws on BigInts.  Serialise as "<digits>n" suffixed strings;
     // the receiver's dc.onmessage parses with the inverse reviver.
-    state.dc.send(JSON.stringify(payload, bigintReplacer));
+    const text = JSON.stringify(payload, bigintReplacer);
+    // 4.164.0 THE DOOR COUNTS. Every frame the kernel builds is meant to be at
+    // or under WIRE_FRAME_CEILING. This does NOT refuse one that is over: the
+    // merge export and any producer not yet inventoried still send frames that
+    // channels carry today, and refusing them would lose what now arrives. It
+    // names them, by type, at most once a minute each, so the next change works
+    // from a list and not from a guess. (A length under a third of the ceiling
+    // cannot be over it in UTF-8, so the common frame costs one comparison.)
+    if (text.length * 3 > WIRE_FRAME_CEILING) {
+      const bytes = utf8Bytes(text);
+      if (bytes > WIRE_FRAME_CEILING) this._noteOverCeiling(payload, bytes);
+    }
+    state.dc.send(text);
+  }
+
+  _noteOverCeiling(payload, bytes) {
+    const kind = `${payload?.type ?? payload?.k ?? '?'}/${payload?.body?.type ?? '-'}`;
+    const m = (this._overCeiling ??= new Map());
+    const now = Date.now();
+    const e = m.get(kind) ?? { count: 0, max: 0, loggedAt: 0, total: 0 };
+    e.count++; e.total++; if (bytes > e.max) e.max = bytes;
+    if (now - e.loggedAt >= 60_000) {
+      // WHO BUILT IT (4.164.0, after the first testnet run logged a 66,296-byte
+      // REPLAYUP and could not say whose it was). A routed frame leaves its
+      // builder with hops 1 and is forwarded with hops above 1, so `built` tells
+      // a frame this node made from one it is passing along. The counts and the
+      // part and corr marks tell a cut push from an uncut one and a merge frame
+      // from a plain pull answer. No body, no id beyond a prefix.
+      const b = payload?.body, p = b?.payload;
+      const shape = (b && typeof b === 'object') ? {
+        built: b.hops === 1,
+        hops: Number.isFinite(b.hops) ? b.hops : null,
+        origin: typeof b.originId === 'string' ? b.originId.slice(0, 10) : null,
+        pathLen: Array.isArray(b.path) ? b.path.length : 0,
+        rpathLen: Array.isArray(b.rpath) ? b.rpath.length : 0,
+        msgs: Array.isArray(p?.msgs) ? p.msgs.length : null,
+        dels: Array.isArray(p?.dels) ? p.dels.length : null,
+        part: Number.isInteger(p?.part) ? `${p.part}/${p.of}` : null,
+        corr: typeof p?.corr === 'string',
+        topic: typeof p?.topicId === 'string' ? p.topicId.slice(0, 12) : null,
+      } : {};
+      this._log('frame-over-ceiling', { kind, bytes, max: e.max, count: e.count, total: e.total, ceiling: WIRE_FRAME_CEILING, ...shape });
+      e.loggedAt = now; e.count = 0;
+    }
+    m.set(kind, e);
+  }
+
+  /** Frames sent over the wire ceiling since start, by kind: { kind: { total, max } }. */
+  overCeilingStats() {
+    const out = {};
+    for (const [k, e] of (this._overCeiling ?? [])) out[k] = { total: e.total, max: e.max };
+    return out;
   }
 
   /**

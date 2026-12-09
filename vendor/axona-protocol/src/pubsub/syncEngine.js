@@ -29,6 +29,7 @@
 import { T, METRICS_LEASE_MS, APPOINTMENT_SKEW_MS, STANDING_LEASE_MAX_MS, STANDBY_LEASE_MS } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeRole, RootClaim } from './rootClaim.js';
+import { utf8Bytes, packWireParts, WIRE_PACK_BODY, WIRE_BODY_MAX } from '../transport/wire.js';
 
 // ── The typed policy table ──────────────────────────────────────────────
 // Fields (all required — smoke_sync_engine.mjs asserts completeness):
@@ -160,8 +161,30 @@ export const syncEngineMethods = {
     const sinceHw = Number.isFinite(payload.sinceHw) ? payload.sinceHw : 0;
     const { msgs, dels } = this._syncDelta(role, sinceHw);
     if ((msgs.length || dels.length) && isHexId(lc(payload.parentId))) {
-      this._emitReplayUp(idBig(payload.parentId), { topicId: idHex(role.topicId), msgs, dels });
+      // 4.164.0: the answer is cut into frames under the wire ceiling, sent in
+      // order, deletions first. The asker's ingest is a union per entry, so
+      // several frames read as one did.
+      const head = { topicId: idHex(role.topicId) };
+      const room = this._wirePartRoom(head);
+      const parts = packWireParts(msgs, dels, room, room);
+      const to = idBig(payload.parentId);
+      const sendFrom = (i) => {
+        if (i >= parts.length) return;
+        Promise.resolve(this._emitReplayUp(to, { ...head, msgs: parts[i].msgs, dels: parts[i].dels, ...(parts.length > 1 ? { part: i + 1, of: parts.length } : {}) }))
+          .then((r) => { if (i + 1 < parts.length && r && r.consumed) sendFrom(i + 1); else if (i + 1 < parts.length) this._log('info', 'replayup-parts-stopped', { topic: head.topicId.slice(0, 12), sent: i + 1, of: parts.length }); }, () => {});
+      };
+      sendFrom(0);
     }
+  },
+  /**
+   * Bytes of entries one packed frame may carry beside its fixed fields. The
+   * frame packs to the target; where the fixed fields alone are near the target
+   * (a full subscriber list is about 28 KB) the entries still get 8 KiB, or what
+   * the ceiling leaves, and never less than 1 KiB so a push always advances.
+   */
+  _wirePartRoom(fixed) {
+    const f = utf8Bytes(JSON.stringify(fixed));
+    return Math.max(WIRE_PACK_BODY - f, Math.min(8192, WIRE_BODY_MAX - f), 1024);
   },
 
   // ── PUSH side: move a role's full state to one peer ─────────────────────
@@ -181,6 +204,7 @@ export const syncEngineMethods = {
     if (delta) full = false;
     const { msgs, dels } = delta ? this._syncDelta(role, sinceHw) : full ? this._syncSnapshot(role) : { msgs: [], dels: [] };
     const payload = { topicId: idHex(topicBig), from: idHex(this.nodeId), msgs, dels, ...(rd ? { rd } : {}) };
+    const firstOnly = {};   // 4.164.0: what rides the FIRST part of a cut push and no other
     // SUBSCRIBER-LIST REPLICATION: on a FULL push, carry the root's direct
     // subscriber/children list so the backup can re-adopt them into its fanout on
     // promotion (collapses the post-migration orphan window). Only from a live root
@@ -191,7 +215,7 @@ export const syncEngineMethods = {
         subs.push({ id: h, since: (s && Number.isFinite(s.since)) ? s.since : 0, child: role.children?.has(h) ? 1 : 0 });
         if (subs.length >= 256) break;   // bound the payload
       }
-      if (subs.length) payload.subs = subs;
+      if (subs.length) firstOnly.subs = subs;
     }
     // METRICS-LEASE REPLICATION (#47): on a full push, carry the root's remaining
     // publish lease so a promoted backup keeps emitting metricTopic(T) snapshots across
@@ -203,9 +227,9 @@ export const syncEngineMethods = {
     // full push (0 = no/lapsed lease) so a push that finds the lease gone CLEARS the
     // backup's inherited value rather than letting a last-seen expiry outlive demand.
     if (full && this._replicateSubs && role.isRoot) {
-      payload.metricsRemainingMs = role.metricsOn > this._now() ? (role.metricsOn - this._now()) : 0;
+      firstOnly.metricsRemainingMs = role.metricsOn > this._now() ? (role.metricsOn - this._now()) : 0;
       // 6c: the standing lease rides the same full push, so a promoted backup keeps it.
-      if (this._standingLease) payload.standingRemainingMs = role.standingUntil > this._now() ? (role.standingUntil - this._now()) : 0;
+      if (this._standingLease) firstOnly.standingRemainingMs = role.standingUntil > this._now() ? (role.standingUntil - this._now()) : 0;
     }
     // TOPIC LIFETIME (4.1, 4.4; armed only): a REPLICATE names the generation it
     // appoints to and carries its own issue stamp, so the receiver can drop a
@@ -216,8 +240,101 @@ export const syncEngineMethods = {
       if (role.isRoot) payload.gen = this._genOf(role);
       else if (role.standbyGen) payload.gen = { ...role.standbyGen };
     }
-    if (policyName === 'HANDOFF') return this._route(targetBig, T.HANDOFF, payload);
-    return this._route(targetBig, T.REPLICATE, payload);
+    // ── 4.164.0 THE CUT (David 2026-12-08: every node-to-node message under the
+    // 64 KiB frame). A push used to leave as ONE frame holding the whole cache
+    // and every live tombstone; the relay's WebRTC library refuses a send over
+    // 262,144 bytes, so a large enough cache could not be replicated or handed
+    // off at all. Now the entries are packed into parts under the ceiling.
+    //   · Deletions first, bodies after, and the parts are sent IN ORDER, each
+    //     after the one before it was consumed: a retraction is never applied
+    //     after its body, and a receiver ingests each part inline.
+    //   · The subscriber list and the two leases ride part 1 ONLY. The receiver
+    //     reads an absent field as "leave what is installed" and an empty list or
+    //     a zero as "clear", so a later part must not carry them.
+    //   · The generation and the issue stamp ride every part: each is a grant.
+    //   · A push that fits one part is byte-for-byte the frame it always was.
+    //   · The result is the first part's failure, or the last part's answer with
+    //     `retained` true only if EVERY part answered retained. A root credits a
+    //     backup on that result exactly as it did on one frame's.
+    const { msgs: _m, dels: _d, ...every } = payload;
+    const firstFixed = { ...every, ...firstOnly };
+    const parts = packWireParts(msgs, dels, this._wirePartRoom(firstFixed), this._wirePartRoom(every), undefined,
+      Object.keys(firstOnly).length ? WIRE_BODY_MAX - utf8Bytes(JSON.stringify(firstFixed)) : Infinity);
+    const n = parts.length;
+    const handoff = policyName === 'HANDOFF';
+    // A cut HANDOFF names its transfer and each part, and the heir echoes them:
+    // the leaver holds the topic acked only when every part of THIS transfer was
+    // acknowledged in full (_onHandoffAck). A one-part handoff is unchanged.
+    let xfer = null;
+    if (handoff) {
+      const key = lc(payload.topicId);
+      if (n > 1) {
+        // WF-2 (Orion d44026ba): one entry per TRANSFER, not per topic. A retry
+        // round starts a new transfer while the round before is still sending;
+        // replacing its entry refused that round's last acks.
+        xfer = Math.random().toString(16).slice(2, 14).padEnd(12, '0');
+        const byTopic = (this._handoffXfer ??= new Map());
+        let xs = byTopic.get(key);
+        if (!(xs instanceof Map)) { xs = new Map(); byTopic.set(key, xs); }
+        if (xs.size >= 8) xs.delete(xs.keys().next().value);
+        xs.set(xfer, { of: n, got: new Set() });
+      }
+      else this._handoffXfer?.delete(key);
+    }
+    const frame = (i) => {
+      const f = { ...every, ...(i === 0 ? firstOnly : {}), msgs: parts[i].msgs, dels: parts[i].dels };
+      if (n > 1) {
+        f.part = i + 1; f.of = n;
+        if (xfer) f.xfer = xfer;
+        // A delta's chain at the receiver steps since -> hw on part 1; the
+        // later parts continue from hw (wireHandlers._replicaRetained).
+        if (i > 0 && rd && rd.since !== null && rd.since !== undefined) f.rd = { since: rd.hw, hw: rd.hw };
+      }
+      return f;
+    };
+    const emit = (f) => (handoff ? this._route(targetBig, T.HANDOFF, f) : this._route(targetBig, T.REPLICATE, f));
+    // WF-4 (Orion d44026ba): ONE cut full replicate at a time per (topic, target).
+    // On a hot topic each write started another N-part loop to the same backup;
+    // the loops interleaved. A full push that arrives while one is out is not
+    // sent: it marks the running one dirty and its caller gets the answer of the
+    // ONE rerun that follows, which snapshots the cache afresh.
+    const coalesce = !handoff && full && n > 1;
+    const pk = coalesce ? `${payload.topicId}|${idHex(targetBig)}` : null;
+    if (coalesce) {
+      const act = (this._pushActive ??= new Map());
+      const a = act.get(pk);
+      if (a) {
+        a.dirty = true; a.opts = { full, sinceHw, rd };
+        this._pushCoalesced = (this._pushCoalesced ?? 0) + 1;
+        return new Promise((res) => a.waiters.push(res));
+      }
+      act.set(pk, { dirty: false, opts: null, waiters: [] });
+    }
+    const done = (r) => {
+      if (!coalesce) return r;
+      const a = this._pushActive.get(pk);
+      this._pushActive.delete(pk);
+      if (a && a.dirty) {
+        const again = this.axonRoles.get(topicBig) === role
+          ? Promise.resolve().then(() => this._syncPush(targetBig, topicBig, role, policyName, a.opts))
+          : Promise.resolve(undefined);
+        again.then((rr) => a.waiters.forEach((w) => w(rr)), () => a.waiters.forEach((w) => w(undefined)));
+      }
+      return r;
+    };
+    let first;
+    try { first = emit(frame(0)); } catch (e) { done(undefined); throw e; }
+    if (n === 1) return first;
+    this._wireCut = (this._wireCut ?? 0) + 1;
+    return Promise.resolve(first).then(async (r0) => {
+      let r = r0, allRetained = !!(r0 && r0.retained === true);
+      for (let i = 1; i < n; i++) {
+        if (!(r && r.consumed)) { this._log('info', 'push-parts-stopped', { topic: payload.topicId.slice(0, 12), policy: policyName, sent: i, of: n }); return r; }
+        r = await emit(frame(i));
+        if (!(r && r.retained === true)) allRetained = false;
+      }
+      return (r && typeof r === 'object' && r.consumed && 'retained' in r) ? { ...r, retained: allRetained } : r;
+    }).then(done, (e) => { done(undefined); throw e; });
   },
 
   // ── INGEST side: the ONE receiver composition ───────────────────────────
@@ -275,7 +392,9 @@ export const syncEngineMethods = {
       if (leaver && isHexId(leaver)) {
         try {
           this._route(idBig(leaver), T.HANDOFFACK,
-            { topicId: payload.topicId, held: tally.held, sent: tally.sent });
+            { topicId: payload.topicId, held: tally.held, sent: tally.sent,
+              // 4.164.0: a part of a cut handoff is acknowledged AS that part.
+              ...(typeof payload.xfer === 'string' && Number.isInteger(payload.part) ? { xfer: payload.xfer, part: payload.part, of: payload.of } : {}) });
         } catch { /* best-effort */ }
       }
       // RECORD, not diagnostic (dual-root packet Part 5.1, axona-docs 14a6bd8):

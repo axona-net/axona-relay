@@ -146,7 +146,7 @@ export class AxonaManager {
     returnRoute = null,            // Closer-Born v0.6 return routes (David 2026-11-03 "go ahead with the return routes"): DEFAULT OFF; null = env RETURN_ROUTE                // Closer-Born Relay Inherits the Root v0.4 Part 3e (David 2026-11-03 "go ahead with the cutover state machine"): DEFAULT OFF; null = env CUTOVER
     routeTypeTally = null,         // DIAGNOSTIC (David 2026-11-16 "build the per-type count"): DEFAULT OFF; env ROUTE_TYPE_TALLY=1. Counts this manager's routed sends and received frames BY TYPE. Changes no decision.
     announceNewOnly = null,        // 4.150.0 (David 2026-11-16 "build the announce-only-the-new-topic change"): DEFAULT OFF; env ANNOUNCE_NEW_ONLY=1. A root claim announces THAT topic; the full list stays on the BEACON_MS timer.
-    beaconChunk = null,            // 4.151.0 (David 2026-11-16 "chunk the timer's list and fix the beacon handler"): DEFAULT OFF; env BEACON_CHUNK=1. A beacon lists at most BEACON_TOPICS_MAX topics; a longer list goes out as several beacons.
+    beaconChunk = null,            // 4.151.0 (David 2026-11-16 "chunk the timer's list and fix the beacon handler"): DEFAULT ON since 4.164.0 (env BEACON_CHUNK=0 turns it off). A beacon lists at most BEACON_TOPICS_MAX topics; a longer list goes out as several beacons.
     beaconVerdict = null,          // 4.151.0: DEFAULT OFF; env BEACON_VERDICT=1. The beacon handler reports 'consumed' at the node the beacon was addressed to, so a delivered beacon stops counting as a failed routed send.
     flightAddressGuard = null,     // 4.152.0: DEFAULT OFF; env FLIGHT_ADDRESS_GUARD=1. INGESTACK, RECEIPTPROBE and RECEIPTNACK are handled only at the node they are addressed to; a routed frame's handler also runs at its sender's own hop 0, where these three returned 'consumed' and the frame never left. 4.153.0, same switch: a receipt probe carries the flight's ack routing and is answered to the node that asked (the walk's origin), signed when the root holds the message.
     pubHintLive = null,            // 4.154.0: DEFAULT OFF; env PUB_HINT_LIVE=1. A publish is pinned to its root hint only when the hint is a fresh beacon's root or a peer with an open, healthy channel, and never to a node on hold. A pinned publish this node is subscribed to and does not see come back puts the hint on hold (2 min, 10 on repeat) and drops the cached guess; the retry goes to the bare topic id.
@@ -394,7 +394,7 @@ export class AxonaManager {
     // breadcrumb is a hint: authority rests on signed envelopes and corr.
     this._returnRoute     = !!(returnRoute ?? envNum('RETURN_ROUTE', 0));
     this._announceNewOnly = !!(announceNewOnly ?? envNum('ANNOUNCE_NEW_ONLY', 0));
-    this._beaconChunk     = !!(beaconChunk ?? envNum('BEACON_CHUNK', 0));
+    this._beaconChunk     = !!(beaconChunk ?? envNum('BEACON_CHUNK', 1));   // 4.164.0: DEFAULT ON. An unchunked beacon lists every topic a root holds and was seen at 234 KB; BEACON_CHUNK=0 turns it off.
     this._beaconVerdict   = !!(beaconVerdict ?? envNum('BEACON_VERDICT', 0));
     this._flightAddressGuard = !!(flightAddressGuard ?? envNum('FLIGHT_ADDRESS_GUARD', 0));
     this._pubHintLive     = !!(pubHintLive ?? envNum('PUB_HINT_LIVE', 0));

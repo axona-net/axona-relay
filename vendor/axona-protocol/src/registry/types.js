@@ -24,6 +24,8 @@
 // idempotency) not answerable from — or, for the latter three, not present in —
 // the projection.
 
+import { WIRE_FRAME_CEILING } from '../transport/wire.js';
+
 export const FrameKind = Object.freeze({
   REQUEST_RESPONSE: 'REQUEST_RESPONSE', ONE_WAY: 'ONE_WAY', MULTICAST: 'MULTICAST', UNSOLICITED_EVENT: 'UNSOLICITED_EVENT',
 });
@@ -106,7 +108,12 @@ export const MAX_CAP_STR = 256;
 export const MAX_CAP_KEYS = 16;
 export const MAX_LIST = 16;          // errorContract, traceFields, schema/correlation/idempotency lists
 export const MAX_VARIANT_CASES = 32;
-export const MAX_BYTES_CEILING = 1 << 16;   // 65536 — hard global cap on a per-scalar byte budget
+// 4.169.0 ONE NUMBER (David 2026-12-08: "Why is this value used in two places?").
+// The cap on one field's byte budget was written as its own 65536 beside the
+// wire's 64 KiB frame ceiling. A field cannot be larger than the frame that
+// carries it, so the cap IS the frame ceiling and is now read from it. Raising
+// one without the other is no longer possible. fence_wire_frame_publish pins both.
+export const MAX_BYTES_CEILING = WIRE_FRAME_CEILING;   // 65536: the hard global cap on a per-scalar byte budget
 
 const isStr = (x) => typeof x === 'string' && x.length > 0 && x.length <= 256;
 const isBoundedStr = (x, m) => typeof x === 'string' && x.length > 0 && x.length <= m;
