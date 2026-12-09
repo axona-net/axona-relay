@@ -9,6 +9,8 @@
 // ── Inbound caps (D-1: bound attacker-controlled payloads) ──────────────
 // Re-exported via AxonaManager.js unchanged — AxonaPeer and std/chunk import
 // these as the publish-size contract; independent of the pub/sub mechanism.
+import { WIRE_PACK_BODY } from '../transport/wire.js';   // 4.170.0: the merge export packs to the wire frame target
+
 export const MAX_PUBLISH_BYTES = 256 * 1024;         // clamp on an app's own maxPublishBytes option (chars); NOT the publish limit since 4.164.0
 // 4.164.0: no longer the default publish limit. peer.pub's limit is the frame on
 // the wire (transport/wire.js WIRE_FRAME_CEILING, 64 KiB, UTF-8 bytes). This
@@ -546,15 +548,39 @@ export const HANDOFF_ACK_MAX_MS       = 5000;  // per-round window cap (leave()'
 // of ~100 signed bodies verifies in ~100 ms on a relay); it informs, it does
 // not prove. A_ack = HANDOFF_ACK_MAX_MS. The constant is the universal worst
 // case 2 × ((2 + 2·F_MAX) × S_MAX + A_ack), never below HANDOFF_ACK_MAX_MS.
+// 4.170.0 THE EXPORT IS CUT TO THE WIRE FRAME (David 2026-12-09: "We need to do
+// the merge export"). A data frame of the export was packed to
+// REPLAY_CHUNK_BYTES, 96 KiB of characters: over the 64 KiB frame ceiling, and
+// the one cache transfer 4.169.0 left uncut (a 66,296-byte frame was read on
+// testnet). It is now packed by wire bytes to MERGE_FRAME_BYTES, the same
+// target every other cut transfer packs to. More frames means a larger F_MAX
+// and so a larger A.
+//
+// THE VERSION STAYS 1, on purpose. The export is pulled one frame at a time by
+// cursor, so the puller never assumed a frame size; only the bound A depends
+// on it. An OFFER carries A, and a peer accepts any A from A_min to 4 x its
+// own. Old A = 191,000 ms and new A = 194,500 ms each fall inside the other's
+// limits (old 5,000 to 764,000; new 5,000 to 778,000), so an old node and a
+// new node still merge during a roll. A new version would have made them
+// refuse each other. fence_merge_export_frames pins the two numbers.
+export const MERGE_FRAME_BYTES      = WIRE_PACK_BODY;
 export const MERGE_TIMING_VERSION   = 1;
 export const MERGE_TOMB_PROOF_MAX_BYTES = 512;                       // one signed kill proof, serialized, upper bound
 export const EXPORT_BYTES_MAX       = CACHE_BYTES                       // bodies
                                     + CACHE_MAX * MERGE_TOMB_PROOF_MAX_BYTES   // tombstones with proofs (count bounded by the body cap)
                                     + CACHE_MAX * 2 * 80                      // manifest: two msgId lists
                                     + 1024                                    // header frame
-                                    + REPLAY_CHUNK_BYTES;                     // one frame of packing slack
-export const MERGE_F_MAX            = Math.ceil(EXPORT_BYTES_MAX / REPLAY_CHUNK_BYTES) + 1;
-export const MERGE_S_MAX_MS         = 250;
+                                    + REPLAY_CHUNK_BYTES;                     // one frame of packing slack (kept at the old size: the bound must not shrink)
+export const MERGE_F_MAX            = Math.ceil(EXPORT_BYTES_MAX / MERGE_FRAME_BYTES) + 1;
+// 4.170.0: 75 ms per frame, was 250 ms. The allowance was set for a 96 KiB
+// frame of about 100 signed bodies. A frame is now 28 KiB, so an export of the
+// same bytes takes 3.4 times the frames and the same verification work. At
+// 250 ms the bound A came to 625 s, and a write held at a gate that long is
+// refused as stale when its publisher re-sends it (fence_merge_gate_late_ack
+// check 3 read that). At 75 ms A is 194,500 ms against 191,000 ms before.
+// As before the figure informs and does not prove: the 2026-10-08 matrix read
+// 39 ms p50 for one hop.
+export const MERGE_S_MAX_MS         = 75;
 export const MERGE_TIMEOUT_MS       = Math.max(HANDOFF_ACK_MAX_MS, 2 * ((2 + 2 * MERGE_F_MAX) * MERGE_S_MAX_MS + HANDOFF_ACK_MAX_MS));
 // The remaining round constants (packet 4(d), "Shared parameters, bound to the round").
 export const MERGE_A_MIN_MS         = HANDOFF_ACK_MAX_MS;       // an offered A below this is refused-timing

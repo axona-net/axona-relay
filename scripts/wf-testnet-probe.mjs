@@ -47,6 +47,7 @@ out.lateReceived = late.size;
 out.expected = ids.length;
 out.overCeilingLogged = over.length;
 out.overCeilingKinds = [...new Set(over.map((c) => c && c.kind))];
+out.overCeilingDetail = over.slice(0, 6).map((c) => ({ kind: c.kind, bytes: c.bytes, built: c.built, hops: c.hops, origin: c.origin, msgs: c.msgs, dels: c.dels, part: c.part, corr: c.corr }));
 out.ms = Date.now() - t0;
 console.log(JSON.stringify(out));
 for (const x of [A, B, C]) { try { await x.close(); } catch { /* */ } }

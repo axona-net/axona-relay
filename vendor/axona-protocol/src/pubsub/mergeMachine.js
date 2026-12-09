@@ -76,8 +76,9 @@
 //   a lost completion keeps the export pinned as W's child until its own
 //   TTL — the custodian rule, unconditional.
 // =====================================================================
+import { wireEntryBytes } from '../transport/wire.js';
 import {
-  T, REPLAY_CHUNK_BYTES, FUTURE_TOLERANCE_MS,
+  T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
   MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES,
@@ -685,8 +686,18 @@ export const mergeMachineMethods = {
     const items = m.snapshot.items;
     let start = 0;
     if (want !== 'h') { while (start < items.length && cursorOf(items[start].e) !== want) start++; start++; }
-    const sizeOf = (it) => (it.e.json ? it.e.json.length : 0) + 160;
-    // Each frame is at most REPLAY_CHUNK_BYTES and NEVER ENDS INSIDE AN
+    // 4.170.0: an entry costs what it costs ON THE WIRE (UTF-8 bytes, the body's
+    // escaping included) plus its id in the frame's slice list; the frame is
+    // packed to the room the wire frame leaves beside its fixed fields. It was
+    // 96 KiB of characters, over the 64 KiB ceiling.
+    const fixed = { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, cursor: want, lastCursor: 'x'.repeat(96), more: true,
+      msgs: [], dels: [], slice: { bodies: [], dels: [] }, manifest: { bodies: m.manifest.bodies.length, dels: m.manifest.dels.length, hash: m.hash } };
+    const FRAME = Math.min(MERGE_FRAME_BYTES, this._wirePartRoom(fixed));
+    const sizeOf = (it) => {
+      if (it.kind === 'body') return wireEntryBytes({ json: it.e.json, publishTs: it.e.publishTs, msgId: it.e.msgId, seq: it.e.seq }) + String(it.e.msgId).length + 4;
+      const { publishTs: _p, ...d } = it.e; return wireEntryBytes(d) + String(it.e.msgId).length + 4;
+    };
+    // Each frame is at most FRAME and NEVER ENDS INSIDE AN
     // EQUAL-STAMP GROUP: when the next entry would overflow the frame, the
     // frame ends BEFORE the group that entry belongs to (members of that group
     // already placed move to the next frame), unless the group alone exceeds a
@@ -696,9 +707,9 @@ export const mergeMachineMethods = {
     let i = start, bytes = 0;
     while (i < items.length) {
       const size = sizeOf(items[i]);
-      if (bytes + size > REPLAY_CHUNK_BYTES && i > start) {
+      if (bytes + size > FRAME && i > start) {
         const ts = items[i].e.publishTs;
-        if (items[i - 1].e.publishTs === ts && groupBytes(i) <= REPLAY_CHUNK_BYTES) {
+        if (items[i - 1].e.publishTs === ts && groupBytes(i) <= FRAME) {
           while (i > start && items[i - 1].e.publishTs === ts) i--;   // end before the group
         }
         break;
