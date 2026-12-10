@@ -1279,6 +1279,10 @@ export class AxonaPeer extends DHT {
         node.connections?.delete(leaving);
         try { node.transport?.closeConnection?.(leaving); } catch { /* dying channel */ }
         this._emitLog?.('info', 'peer-leaving', { from: toHex(leaving) });
+        // 4.171.0: a bridge that announces its own departure (a restart, a deploy)
+        // is the commonest way a node loses its bridge, and it never reaches
+        // _peerDeath. Testnet B2 2026-12-10 00:35:11Z: peer-leaving, no death.
+        try { this._brOnBridgeLost(leaving); } catch { /* best-effort; the period still runs */ }
         // A departing peer is as gone as a dead one for pub/sub state: sweep
         // its ghost beacons AND any upstream pins on it BEFORE the immediate
         // tick below, so the re-anchor renews unpinned instead of toward the
