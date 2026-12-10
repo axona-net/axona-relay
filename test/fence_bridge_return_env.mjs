@@ -61,6 +61,10 @@ console.log('fence_bridge_return_env');
   check('E4 a malformed value refuses the start', threw === 4, String(threw));
   const d = buildHealthDump({}, { bridgeReturn: { armed: true, running: false, keepOneIn: 6, standing: 1, stats: { sessions: 2, outcomes: {} } } });
   check('E5 the health dump carries keepOneIn and the standing count', d.bridgeReturn.keepOneIn === 6 && d.bridgeReturn.standing === 1);
+  check('E6 0.216.0: no early field on an older kernel', d.bridgeReturn.early === null);
+  const d2 = buildHealthDump({}, { bridgeReturn: { armed: true, stats: { sessions: 1, outcomes: {} }, early: { minMs: 30000, spreadMs: 600000, cooldownMs: 600000, pending: true, lost: 2, scheduled: 1, ran: 0, coalesced: 1, cooledDown: 0, regularSooner: 0 } } });
+  const e = d2.bridgeReturn.early;
+  check('E7 0.216.0: the dump carries the early return\'s counters', e && e.pending === true && e.lost === 2 && e.scheduled === 1 && e.ran === 0 && e.coalesced === 1 && e.cooledDown === 0 && e.regularSooner === 0, JSON.stringify(e));
 }
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

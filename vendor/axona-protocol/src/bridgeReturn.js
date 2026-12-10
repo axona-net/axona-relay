@@ -39,6 +39,9 @@ export const BRIDGE_RETURN_DEFAULTS = Object.freeze({
   cooldownCeilMs:  6 * 60 * 60 * 1000,  // 5.5
   maxCandidates:   3,                   // names tried in one return, one at a time, until one binds
   keepOneIn:       6,                   // 4.166.0: about one node in this many keeps the bridge it returned to (0 = none, 1 = every node)
+  earlyMinMs:      30 * 1000,           // 4.171.0: no early return sooner than this after a bridge is lost (a restarting bridge comes back first)
+  earlySpreadMs:   10 * 60 * 1000,      // 4.171.0: each node draws its delay uniformly over this window (the stagger)
+  earlyCooldownMs: 10 * 60 * 1000,      // 4.171.0: at most one early return per node in this long
   recentMax:       64,                  // 5.6: bounded set of recent attempts
   recentTtlMs:     6 * 60 * 60 * 1000,
   skewMs:          5 * 60 * 1000,       // 5.4: a timestamp this far ahead is refused

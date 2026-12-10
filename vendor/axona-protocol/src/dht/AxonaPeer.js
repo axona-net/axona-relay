@@ -390,6 +390,14 @@ export class AxonaPeer extends DHT {
       now:         typeof bridgeReturn.now === 'function' ? bridgeReturn.now : () => Date.now(),
       rnd:         typeof bridgeReturn.rnd === 'function' ? bridgeReturn.rnd : Math.random,
       phaseMs:     Number.isSafeInteger(bridgeReturn.phaseMs) ? bridgeReturn.phaseMs : null,
+      // 4.171.0 THE EARLY RETURN (David 2026-12-09: "Build the early return
+      // when a node loses its bridge, but make it staggered so that we don't
+      // have all nodes reconnecting at once"). See _brOnBridgeLost.
+      early:       bridgeReturn.early === false ? null : {
+        minMs:      bridgeReturn.early?.minMs      ?? BRIDGE_RETURN_DEFAULTS.earlyMinMs,
+        spreadMs:   bridgeReturn.early?.spreadMs   ?? BRIDGE_RETURN_DEFAULTS.earlySpreadMs,
+        cooldownMs: bridgeReturn.early?.cooldownMs ?? BRIDGE_RETURN_DEFAULTS.earlyCooldownMs,
+      },
     } : null;
     if (this._brCfg) {
       const c = this._brCfg;
@@ -397,6 +405,12 @@ export class AxonaPeer extends DHT {
       if (!(Number.isSafeInteger(c.reserve) && c.reserve >= 0 && c.reserve <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.reserve must be an integer in 0..8');
       if (!(Number.isSafeInteger(c.maxCandidates) && c.maxCandidates >= 1 && c.maxCandidates <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.maxCandidates must be an integer in 1..8');
       if (!(Number.isSafeInteger(c.keepOneIn) && c.keepOneIn >= 0 && c.keepOneIn <= 4096)) throw new TypeError('AxonaPeer: bridgeReturn.keepOneIn must be an integer in 0..4096');
+      if (c.early) {
+        const e = c.early;
+        if (!(Number.isSafeInteger(e.minMs) && e.minMs >= 0)) throw new TypeError('AxonaPeer: bridgeReturn.early.minMs must be a non-negative integer');
+        if (!(Number.isSafeInteger(e.spreadMs) && e.spreadMs >= 1)) throw new TypeError('AxonaPeer: bridgeReturn.early.spreadMs must be a positive integer');
+        if (!(Number.isSafeInteger(e.cooldownMs) && e.cooldownMs >= 0)) throw new TypeError('AxonaPeer: bridgeReturn.early.cooldownMs must be a non-negative integer');
+      }
     }
     /** Seeds are validated here: a seed that is not an address refuses construction. */
     this._brPlan = this._brCfg ? new BridgeReturnPlan({ seeds: bridgeReturn.seeds ?? [], firstBridgeUrl: bridgeReturn.firstBridgeUrl ?? null, periodMs: this._brCfg.periodMs }) : null;
@@ -406,6 +420,8 @@ export class AxonaPeer extends DHT {
     this._brStanding = new Set();   // 4.166.0: bridges this node keeps after a return (keepsBridge)
     this._brUrlId = new Map();      // 4.167.0: bridge address -> the node id it last answered with
     this._brOrigin = null; this._brPhase = null;
+    this._brEarlyTimer = null; this._brEarlyLast = null;   // 4.171.0: the one pending early return, and when the last was drawn
+    this._brEarlyStats = { lost: 0, scheduled: 0, ran: 0, coalesced: 0, cooledDown: 0, regularSooner: 0 };
     /** candidate hex → { via: bigint, exp } — the bridge that named it carries the offer (v0.1 item 3, this one case). */
     this._brVia = new Map();
     this._bootSampleDraining = false;
@@ -1716,6 +1732,7 @@ export class AxonaPeer extends DHT {
     }
     this._brStopped = true;                                    // 4.163.0: no return after stop
     if (this._brTimer) { clearTimeout(this._brTimer); this._brTimer = null; }
+    if (this._brEarlyTimer) { clearTimeout(this._brEarlyTimer); this._brEarlyTimer = null; }   // 4.171.0
     try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
     // Retire the pub/sub machinery on the abrupt path too — a stopped peer
     // must not keep ticking, retrying pendings, or verifying roots (see the
@@ -2252,6 +2269,59 @@ export class AxonaPeer extends DHT {
   }
 
   /**
+   * 4.171.0 THE EARLY RETURN. Until now a node that lost its bridge waited for
+   * its next tick on the lattice, up to a whole period (20 min): after a bridge
+   * restart the bridge held one or two mesh channels for minutes and a newcomer
+   * at that door met nobody (production 2026-12-10 00:06Z, west reader blind).
+   *
+   * Now the loss of a bridge this node held draws ONE extra return, at a delay
+   * drawn uniformly from [minMs, minMs + spreadMs). The draw is the stagger:
+   * every node that loses the same bridge at the same moment draws its own
+   * delay, so a fleet comes back spread over the window, never together.
+   * minMs gives a restarting bridge time to come back up before anyone calls.
+   *
+   * Bounds, so a bridge that flaps cannot turn this into a storm:
+   *   - one pending early return per node; a second loss while one waits joins it;
+   *   - at most one per cooldownMs, counted from the draw;
+   *   - none when the node's next regular tick comes before the drawn delay;
+   *     that tick is the return.
+   * The return itself is the ordinary one: the pick puts the lost bridge first
+   * (4.167.0), the session bound and the trial are unchanged.
+   */
+  _brIsBridgeId(id) {
+    if (typeof id !== 'bigint') return false;
+    if ((id >> 256n) === 0xffn) return true;                       // the SYSTEM region holds bridges and nothing else
+    if (this._brStanding.has(id)) return true;
+    for (const v of this._brUrlId.values()) if (v === id) return true;
+    try { const b = this._node?.transport?.bridgeNodeIdBig; if (b != null && asId(b) === id) return true; } catch { /* no first bridge */ }
+    return false;
+  }
+  _brOnBridgeLost(dead) {
+    if (this._brStopped || !this._bridgeReturnArmed()) return null;
+    const c = this._brCfg; const e = c.early;
+    if (!e || !this._brIsBridgeId(dead)) return null;
+    const st = this._brEarlyStats; const now = c.now();
+    st.lost++;
+    if (this._brEarlyTimer) { st.coalesced++; return 'coalesced'; }
+    if (this._brEarlyLast !== null && now - this._brEarlyLast < e.cooldownMs) { st.cooledDown++; return 'cooled-down'; }
+    const delay = e.minMs + Math.floor(c.rnd() * e.spreadMs);
+    if (this._brOrigin !== null && this._brPhase !== null) {
+      const next = nextTickAt({ originMs: this._brOrigin, phaseMs: this._brPhase, periodMs: c.periodMs, now });
+      if (next - now <= delay) { st.regularSooner++; return 'regular-sooner'; }
+    }
+    this._brEarlyLast = now; st.scheduled++;
+    this._emitLog?.('info', 'bridge-return-early', { bridge: toHex(dead).slice(0, 10), delayMs: delay });
+    this._brEarlyTimer = setTimeout(() => {
+      this._brEarlyTimer = null;
+      if (this._brStopped) return;
+      st.ran++;
+      this._bridgeReturnTick().catch(() => { /* a return that throws is a return that did not happen */ });
+    }, delay);
+    if (typeof this._brEarlyTimer?.unref === 'function') this._brEarlyTimer.unref();
+    return delay;
+  }
+
+  /**
    * ONE return: the pick, then at most the first bridge, inside one session
    * bound; then the trial of one sampled name. Returns the outcome it was
    * counted under, or null when it did not run.
@@ -2425,7 +2495,8 @@ export class AxonaPeer extends DHT {
     const now = this._brCfg.now();
     return { armed: this._bridgeReturnArmed(), running: this._brRunning, reserve: this._brCfg.reserve, periodMs: this._brCfg.periodMs, phaseMs: this._brPhase,
              keepOneIn: this._brCfg.keepOneIn, standing: [...this._brStanding].filter((b) => this._node.synaptome.has(b)).length,
-             fillCap: this._fillCap(), plan: this._brPlan.snapshot(now), stats: this._brStats.snapshot(), recent: this._brRecent.size };
+             fillCap: this._fillCap(), plan: this._brPlan.snapshot(now), stats: this._brStats.snapshot(), recent: this._brRecent.size,
+             early: this._brCfg.early ? { ...this._brCfg.early, pending: this._brEarlyTimer !== null, ...this._brEarlyStats } : null };
   }
 
   // ── TWO POOLS (axona-docs ca52384): the profile, the M cap, the classes ──
@@ -3059,6 +3130,7 @@ export class AxonaPeer extends DHT {
     // mesh _retire → onPeerLost. Transports that do not supply one (sim,
     // pre-4.76.3) log 'unknown'. Makes eviction churn attributable.
     this._emitLog?.('info', 'peer-died-evicted', { peer: toHex(dead), reason: reason ?? 'unknown' });
+    try { this._brOnBridgeLost(dead); } catch { /* the early return is best-effort; the period still runs */ }   // 4.171.0
     this._scheduleMaintain();   // a lost peer may have been a near-quota successor → refill
     return true;
   }

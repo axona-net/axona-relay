@@ -75,6 +75,11 @@ export function buildHealthDump(h, extra = null) {
     outcomes: br.stats?.outcomes ?? null, cooling: Array.isArray(br.plan?.cooling) ? br.plan.cooling.length : null,
     // 0.211.0 (kernel 4.166.0): the standing bridge. null on an older kernel.
     keepOneIn: br.keepOneIn ?? null, standing: br.standing ?? null,
+    // 0.216.0 (kernel 4.171.0): the early return after a lost bridge. null on an older kernel or when it is off.
+    early: br.early && typeof br.early === 'object' ? {
+      pending: br.early.pending === true, lost: br.early.lost ?? 0, scheduled: br.early.scheduled ?? 0, ran: br.early.ran ?? 0,
+      coalesced: br.early.coalesced ?? 0, cooledDown: br.early.cooledDown ?? 0, regularSooner: br.early.regularSooner ?? 0,
+    } : null,
   } : null;
 
   return {
