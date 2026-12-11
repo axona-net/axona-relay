@@ -173,7 +173,12 @@ export function webTransport({
   // 4.140.0: how long the last peer-list is kept for a kernel handler that
   // registers after it arrived (see composite.onPeerList below).
   peerListReplayMs = 60_000,
-  serveMeshFloor = null,          // R4: bound mesh peers needed to serve; null = graduationMeshFloor
+  // R4 serve floor (4.172.0, David 2026-12-11: "keep the gate only for nodes with less than two
+  // mesh links"). Two bound mesh peers is redundancy: a node can pass a message on by a way other
+  // than the one it came in. Decoupled from graduationMeshFloor (3), which still governs when a
+  // node lets its bridge socket go. Issue 78: at 3, a host in a three-host region held only two
+  // peers, declined every walk, and walks bounced past the one capable host to the bridge.
+  serveMeshFloor = 2,
   graduationRecheckMs = 5000,
   // BOUNDED MESH DEGREE (4.95.0). Null/absent ⇒ the mesh keeps a channel to
   // every peer it hears about, which is what every browser and relay wants and
@@ -1797,14 +1802,13 @@ export function webTransport({
   /**
    * R4 (Routed-Walk-Terminals v0.6): can this node SERVE — hold a root, answer
    * a lookup, deliver to subscribers? True when the live mesh holds at least
-   * the serve floor of bound peers. The floor is the graduation floor by choice
-   * (the kernel's existing idea of "meshed"); `serveMeshFloor` diverges them
-   * when David wants that. A door-only node (bridge socket, no mesh) answers
-   * false, and so does a tab whose mesh never formed — the two cases that
-   * rooted axona.chat and stranded it on 2026-10-11.
+   * the serve floor of bound peers: 2 since 4.172.0 (it was the graduation
+   * floor, 3, until issue 78). A door-only node (bridge socket, no mesh) and a
+   * node with a single mesh link answer false: the first is the case that rooted
+   * axona.chat and stranded it on 2026-10-11, the second has no second way out.
    */
   composite.servingCapable = () => {
-    const floor = (Number.isFinite(serveMeshFloor) && serveMeshFloor > 0) ? serveMeshFloor : graduationMeshFloor;
+    const floor = (Number.isFinite(serveMeshFloor) && serveMeshFloor > 0) ? serveMeshFloor : 2;
     return meshBoundCount() >= floor;
   };
   /**
