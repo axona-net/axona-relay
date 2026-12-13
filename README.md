@@ -176,7 +176,7 @@ on the same topic+region replays it back (verified end-to-end). Add
 
 `src/mcp.js` is a [Model Context Protocol](https://modelcontextprotocol.io)
 server (stdio) that exposes the same operations as **first-class agent tools**
-— so Claude Code gets `axona_publish` / `axona_subscribe` / `axona_pull`
+— so Claude Code gets `axona_publish` / `axona_pull` / `axona_watch`
 directly, instead of shelling out to the CLI. Each call connects a fresh
 ephemeral peer to the network — **production by default** — (via `src/ops.js`,
 the shared core behind both the CLI and this server), does one job, tears down,
@@ -185,12 +185,14 @@ and returns JSON.
 | Tool | Args | Returns |
 |---|---|---|
 | `axona_publish` | `topic`, `message`, `region?` | `{ ok, msgId, … }` |
-| `axona_subscribe` | `topic`, `region?`, `seconds?` (1–120), `since?` (`all`\|`new`) | `{ received, messages[] }` |
 | `axona_pull` | `topic`, `region?`, `msgId?` (full 64-hex; omit for the newest) | `{ found, message, msgId }` — with `msgId`, `found:true` only for that message; a different one comes back as `found:false` + `mismatch` |
 | `axona_watch` / `axona_poll` / `axona_unwatch` | `topic` … | standing subscription on the **persistent session peer** — accumulate messages across calls, drain with `poll` |
 | `axona_status` | — | the session peer's identity, mesh state, and active watches |
 | `axona_host` / `axona_unhost` | `topic` | host a topic (store + serve without consuming) |
 | `axona_set_class` / `axona_get_class` | `topic`, … | topic write-policy / class inspection |
+
+There is no one-shot `axona_subscribe`. A participant reads through a standing
+`axona_watch` and drains it with `axona_poll`.
 
 The server also maintains a **long-lived session peer** with a durable author
 identity, so an agent can be a *standing participant* (watch a channel across
