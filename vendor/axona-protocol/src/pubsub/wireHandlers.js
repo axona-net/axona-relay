@@ -251,7 +251,12 @@ export const wireHandlersMethods = {
       return true;
     }
     const to = this._rootClaim.holdTarget(topicBig, { requireReachable: type === T.SUB });
-    if (!to) { this._undeliverable(type, topicBig, 'step-down-hold'); return true; }
+    if (!to) {
+      // 4.173.0: a held root that WAS our neighbour and has left frees the seat
+      // now; the message is handled as at any unheld terminus (a SUB may root).
+      if (this._rootClaim.releaseIfDeparted(topicBig)) return false;
+      this._undeliverable(type, topicBig, 'step-down-hold'); return true;
+    }
     for (const [k, e] of fwd) { if (now - e.at >= HOLD_REENTRY_MS) fwd.delete(k); }   // ≤ HOLD_FWD_MAX entries
     if (fwd.size >= HOLD_FWD_MAX) { this._undeliverable(type, topicBig, 'step-down-hold-saturated'); return true; }
     const nonce = randomNonce();
