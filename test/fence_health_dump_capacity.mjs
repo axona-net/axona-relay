@@ -160,7 +160,7 @@ console.log('F. the per-role row survives the trip');
 {
   const h = { synaptomeSize: 3, axonRoles: [
     { topic: 'aabbccddeeff00', isRoot: false, nature: 'backup', holder: false,
-      subscribers: 0, children: 0, cacheSize: 0, lastReplicaAgeMs: 3794 },
+      subscribers: 0, children: 0, cacheSize: 0, lastReplicaAgeMs: 3794, backupOf: '89' + 'cd'.repeat(32) },
     { topic: '112233445566', isRoot: true, nature: 'root', holder: true,
       subscribers: 4, children: 2, cacheSize: 61, lastReplicaAgeMs: null },
   ] };
@@ -171,6 +171,10 @@ console.log('F. the per-role row survives the trip');
   ok(backup.nature === 'backup' && root.nature === 'root', 'nature is carried');
   ok(backup.replicaAgeMs === 3794, 'lastReplicaAgeMs is carried', backup.replicaAgeMs);
   ok(root.replicaAgeMs === null, 'a never-stamped replica stays null, not 0', root.replicaAgeMs);
+  // kernel 4.176.0: the sender a backup reports
+  ok(backup.backupOf === '89' + 'cd'.repeat(32), 'a backup row carries backupOf, the full id of its sender', backup.backupOf);
+  ok(root.backupOf === null, 'a row with no backupOf carries null', root.backupOf);
+  ok(buildHealthDump({ synaptomeSize: 1, axonRoles: [{ topic: 'aa', isRoot: false, backupOf: 7 }] }).seated[0].backupOf === null, 'a backupOf that is not a string is null', null);
 
   // The exact shape the question turns on, representable end to end.
   const quiet = d.seated.filter((r) => r.subs === 0 && r.cache === 0);
@@ -193,7 +197,8 @@ console.log('G. an old kernel degrades to null, never to zero');
   ok(r.nature === null, 'absent nature is null', r.nature);
   ok(r.replicaAgeMs === null, 'absent replica age is null', r.replicaAgeMs);
   ok(r.cache === 7 && r.kids === 1, 'the fields an old kernel DOES send still arrive');
-  ok(Object.keys(r).length === 7, 'the row shape is identical on both kernels', Object.keys(r));
+  ok(r.backupOf === null, 'absent backupOf (a kernel before 4.176.0) is null', r.backupOf);
+  ok(Object.keys(r).length === 8, 'the row shape is identical on both kernels', Object.keys(r));
 }
 
 // An empty inventory and an unreadable one must never print the same.

@@ -15,7 +15,8 @@
 //   health() -> { synaptomeSize, peers[], subscriptions, axonRoles[], admission, … }
 //   axonRoles[i] -> { topic, isRoot, nature, holder, subscribers,
 //                     children:<count>, cacheSize, lastReplicaAt,
-//                     lastReplicaAgeMs }   <- widened in kernel 4.100.0; the
+//                     lastReplicaAgeMs, backupOf }   <- widened in kernel 4.100.0
+//                     (backupOf from 4.176.0); the
 //   four-field shape is what older kernels return and still reads fine.
 //   admission    -> { roles, maxRoles, seated, saturated, …, capacity }
 //   capacity     -> { servicePressure, helloPressure, tickLagMaxMs, … }
@@ -147,6 +148,12 @@ export function buildHealthDump(h, extra = null) {
       kids: typeof r.children === 'number' ? r.children : null,
       cache: r.cacheSize ?? null,
       replicaAgeMs: r.lastReplicaAgeMs ?? null,
+      // kernel 4.176.0: the full id of the node a BACKUP role last took a replica
+      // from; null for any other role, and null on an older kernel, which does
+      // not report it. It lets an operator name a root that sits on no relay and
+      // no bridge from the relays that back it up (2026-12-21, the bridge
+      // directory). The dump goes to this host's own log and nowhere else.
+      backupOf: typeof r.backupOf === 'string' ? r.backupOf : null,
     })),
   };
 }
