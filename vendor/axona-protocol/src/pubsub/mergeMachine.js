@@ -76,12 +76,12 @@
 //   a lost completion keeps the export pinned as W's child until its own
 //   TTL — the custodian rule, unconditional.
 // =====================================================================
-import { wireEntryBytes } from '../transport/wire.js';
+import { wireEntryBytes, utf8Bytes, WIRE_PACK_BODY } from '../transport/wire.js';
 import {
   T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
-  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES,
+  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX, admitKey, ADMIT_KEY_RE,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
@@ -397,6 +397,113 @@ export const mergeMachineMethods = {
   _mergeTimingAccepted(t) {
     return !!t && t.version === MERGE_TIMING_VERSION && Number.isInteger(t.A) && t.A >= MERGE_A_MIN_MS && t.A <= MERGE_A_MAX_MS && Number.isInteger(t.E) && t.E >= 0 && t.E <= MERGE_E_MAX_MS;
   },
+  // 4.175.0: how many of the header's bodies W already holds, exactly, and the
+  // index as a set so the round can be bound to it. Zero and no set unless the
+  // index is an array of exactly `bodies` DISTINCT lower-case 64-hex ids.
+  _mergeSharedAtAdmission(role, h) {
+    const idx = h?.idx;
+    const n = h?.bodies | 0;
+    const none = { shared: 0, idxSet: null };
+    if (!Array.isArray(idx) || idx.length !== n || n === 0 || n > ADMIT_INDEX_MAX) return none;
+    const idxSet = new Set();
+    for (const k of idx) {
+      if (typeof k !== 'string' || !ADMIT_KEY_RE.test(k) || idxSet.has(k)) return none;
+      idxSet.add(k);
+    }
+    let shared = 0;
+    for (const c of role.cache) if (idxSet.has(admitKey(c.msgId))) shared++;
+    return { shared, idxSet };
+  },
+
+  // 4.175.0: the loser sent a body its index did not name. The round ends
+  // here: W refuses on capacity grounds, which leaves L root with custody, and
+  // W removes what THIS round added, so its pre-round baseline is what it holds.
+  _mergeAdmissionAbort(role, topicBig, p, corr, why, topicIdHex) {
+    this._log('warn', 'merge-admission-violated', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why, added: p.added?.size ?? 0 });
+    role.sync.openPulls.delete(corr);
+    p.state = 'aborted';                                               // r4: a frame still in its ingest await sees this and removes what it adds
+    p.stagedDels = null;                                               // r4: unverified markers never applied; they end with the round
+    this._mergeReleasePins(role, p, 'admission-violated');
+    this._mergeRemoveAdded(role, p, p.added);
+    this._route(idBig(p.loser), T.REPLAYACK, { topicId: topicIdHex, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, disposition: 'refused-capacity', retained: 0, delsActive: 0 });
+    this._stageEnd(role, corr, 'admission-violated');
+  },
+
+  // r5 (Aster cfff56e4 #1): THE ROOM A LIVE RESERVATION SPEAKS FOR, for every
+  // writer on the role that is not a merge frame or an ordinary write: the
+  // unused write reserve, what frames have checked in and not committed, and
+  // what each open round was admitted for and has not yet delivered.
+  _mergeRoomSpoken(role) {
+    const mg = role?.merge;
+    if (!mg?.reserve) return null;                                     // no inbound pull has taken its header
+    let entries = Math.max(0, mg.reserve.entries | 0) + (mg.pending?.entries | 0);
+    let bytes = Math.max(0, mg.reserve.bytes | 0) + (mg.pending?.bytes | 0);
+    for (const p of role.sync?.openPulls?.values?.() ?? []) {
+      if (!p.header || p.state !== 'pulling') continue;
+      const inFlight = p.frameRoom?.entries | 0;
+      const owed = p.admitIdx ? (p.netBodies | 0) - (p.added?.size | 0) - inFlight : (p.header.bodies | 0) - (p.manifest?.bodies?.length | 0);
+      entries += Math.max(0, owed);
+      bytes += Math.max(0, (p.header.bytes | 0) - (p.bytesIn | 0));
+    }
+    return { entries, bytes };
+  },
+
+  // r4 (Aster 225abe6d): remove bodies THIS round inserted. `ids` holds only
+  // ids a completed insertion of this round reported (_ingestStamped's
+  // `inserted`), never an id declared before verification: a body an ordinary
+  // write cached while the frame awaited is that writer's, and stays.
+  _mergeRemoveAdded(role, p, ids) {
+    const keep = new Set(p.baseline || []);
+    for (const id of ids || []) {
+      if (keep.has(id) || role.merge?.pins?.has(id)) continue;
+      const i = role.cache.findIndex((c) => c.msgId === id);
+      if (i < 0) continue;
+      const [old] = role.cache.splice(i, 1);
+      role.cacheIds.delete(id); role.cacheBytes -= old.bytes;
+      // Orion a3123073 #1: a body leaving the cache takes its two shadows with
+      // it, as the cap eviction in _cachePush does: this node no longer vouches
+      // for the replica prefix, and the tombstone-authority body mirror stays
+      // 1:1 with cacheIds.
+      role.replicaChain = null;
+      if (this._tombAuthority) this._taObserveEvict(role, id);
+    }
+  },
+
+  // r4 (Aster 225abe6d): deletions in a merge frame. A marker whose signed kill
+  // verifies HERE and binds to its carrier is applied at once: it stands on its
+  // own proof, so it survives an abort, and _applyKill still checks it against a
+  // held body's author. Every other marker (no proof, a proof that fails, proofs
+  // off) is a compatibility marker: _applyDels would strip the proof and apply
+  // it on the loser's word. It is STAGED on the round and applied only once
+  // every frame has passed, so an aborted round leaves none behind.
+  async _mergeApplyDels(role, topicBig, p, dels, cut) {
+    for (const d of (Array.isArray(dels) ? dels : [])) {
+      if (!d || !d.msgId) continue;
+      const proven = !!(this._killProofs && d.kill && await this._verifyKillProof(role, topicBig, d));
+      if (!proven) { (p.stagedDels ||= []).push(d); continue; }
+      let dd = d;
+      if (dd.claims) { const { claims, ...rest } = dd; dd = { ...rest, claims: await this._verifyKillClaims(role, topicBig, dd) }; }
+      if (this._applyKill(role, topicBig, dd, cut) === false) return false;
+    }
+    return true;
+  },
+
+  // r6 (Aster d2fa56e7): turn the round's staged markers into what would be
+  // committed, WITHOUT committing. A marker reaches the stage because its
+  // signed kill is absent or failed here, so the kill is dropped. Claims it
+  // carries are verified now (the only await) and kept if they verify. The
+  // result is applied later by _applyKill alone, which is synchronous.
+  async _mergePlanStaged(role, topicBig, p) {
+    const out = [];
+    for (const d of (p.stagedDels || [])) {
+      if (!d || !d.msgId) continue;
+      const { kill: _k, claims: _c, ...bare } = d;
+      const claims = (this._killProofs && Array.isArray(d.claims) && d.claims.length) ? await this._verifyKillClaims(role, topicBig, d) : [];
+      out.push(claims.length ? { ...bare, claims } : bare);
+    }
+    return out;
+  },
+
   async _mergeManifestHash(bodies, dels) {
     return sha256Hex(`${bodies.join(',')}|${dels.join(',')}`);
   },
@@ -670,7 +777,22 @@ export const mergeMachineMethods = {
       m.lastCursorSent = 'h';
       this._mergeManifestHash(manifest.bodies, manifest.dels).then((hash) => {
         m.hash = hash;
-        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header: { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash }, cursor: null, more: true, msgs: [], dels: [] });
+        // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa and 8b4a564e,
+        // Orion d04f6051): the header names WHICH bodies the sealed export holds, by
+        // their FULL ids, so W counts exactly the ones it does not hold, and every
+        // data frame is checked against this list. Omitted past ADMIT_INDEX_MAX ids,
+        // where W keeps the whole-export count it always used.
+        // r3 (Aster 233d2c56): each id travels as its first 128 bits in base64url
+        // (admitKey), 22 characters, and the whole header must fit the routed
+        // packing budget, WIRE_PACK_BODY, with the route envelope inside the
+        // reserve. If it does not, the index is left out and W keeps the
+        // whole-export count.
+        let header = { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash };
+        if (manifest.bodies.length <= ADMIT_INDEX_MAX) {
+          const withIdx = { ...header, idx: manifest.bodies.map(admitKey) };
+          if (utf8Bytes(JSON.stringify({ topicId: payload.topicId, corr, header: withIdx })) <= WIRE_PACK_BODY) header = withIdx;
+        }
+        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header, cursor: null, more: true, msgs: [], dels: [] });
         this._log('info', 'merge-bound', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), winner: requester.slice(0, 10), winnerEpoch, bodies: manifest.bodies.length, dels: manifest.dels.length, bytes });
       });
       return;
@@ -756,22 +878,41 @@ export const mergeMachineMethods = {
       // MERGE_WRITE_RESERVE must fit under the caps. Fail closed.
       const h = payload.header;
       const baselineN = role.cache.length, baselineB = role.cacheBytes;
-      const needN = baselineN + (h.bodies | 0) + MERGE_WRITE_RESERVE_ENTRIES;
-      const needB = baselineB + (h.bytes | 0) + MERGE_WRITE_RESERVE_BYTES;
+      // 4.175.0 NET-NEW ADMISSION (open question 14). 4.174.0 added the whole
+      // export to the whole baseline, so a body both sides hold counted twice:
+      // with CACHE_MAX 1024 and the 64 reserve, two roots sharing more than about
+      // 480 cached messages were refused on every retry, and kept two roots for
+      // good. A header whose index lists exactly `bodies` distinct full ids is
+      // counted net of the ids W holds NOW, exactly. The index is then BOUND to
+      // the round: every data frame's manifest ids must be in it, or the round
+      // aborts with W's baseline intact (_mergeAdmissionAbort). Without a
+      // well-formed index the 4.174.0 count stands. ENTRIES only: the byte check
+      // keeps the 4.174.0 whole-export count, because the header's bytes are
+      // WIRE bytes and W's cache counts STORED bytes, and the two are not
+      // subtracted from each other (Aster 8b4a564e). The reserve and both caps
+      // are unchanged.
+      const { shared, idxSet } = this._mergeSharedAtAdmission(role, h);
+      const netBodies = Math.max(0, (h.bodies | 0) - shared);
+      // r4: bodies another round has checked in but not yet committed are spoken for.
+      const pendA = role.merge?.pending || { entries: 0, bytes: 0 };
+      const needN = baselineN + pendA.entries + netBodies + MERGE_WRITE_RESERVE_ENTRIES;
+      const needB = baselineB + pendA.bytes + (h.bytes | 0) + MERGE_WRITE_RESERVE_BYTES;
       if (needN > this._cacheMax || needB > this._cacheBytes) {
-        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, bytes: h.bytes, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
+        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, shared, netBodies, bytes: h.bytes, indexed: !!idxSet, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
         this._route(idBig(p.loser), T.REPLAYACK, { topicId: payload.topicId, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, disposition: 'refused-capacity', retained: 0, delsActive: 0 });
         role.sync.openPulls.delete(corr);
         this._stageEnd(role, corr, 'refused-capacity');
         return;
       }
       p.header = { ...h };
+      p.added = new Set();
+      if (idxSet) { p.admitIdx = idxSet; p.netBodies = netBodies; }   // the round is bound to its index
       if (!role.merge) role.merge = makeMergeState();
       p.baseline = role.cache.map((c) => c.msgId);                      // 4.159.0: this round's own pins, so ending another round cannot drop them
       for (const id of p.baseline) role.merge.pins.add(id);            // pin the baseline
       role.merge.reserve = { entries: MERGE_WRITE_RESERVE_ENTRIES, bytes: MERGE_WRITE_RESERVE_BYTES };
       p.cursor = 'h';
-      this._log('info', 'merge-admitted', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), bodies: h.bodies, dels: h.dels, bytes: h.bytes, baselineN });
+      this._log('info', 'merge-admitted', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), bodies: h.bodies, shared, netBodies, dels: h.dels, bytes: h.bytes, baselineN });
       this._mergePull(topicBig, role, corr, 'h');
       return;
     }
@@ -779,15 +920,80 @@ export const mergeMachineMethods = {
     const got = payload.cursor == null ? null : String(payload.cursor);
     if (got !== p.cursor) { this._log('warn', 'merge-cursor-invalid', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), side: 'winner' }); return; }
     const slice = payload.slice || { bodies: [], dels: [] };
+    // Orion a3123073 #2: a slice that is not two arrays is refused here. It used
+    // to throw a TypeError out of the frame handler on `slice.bodies.length`.
+    if (!Array.isArray(slice.bodies) || !Array.isArray(slice.dels)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'malformed-slice', payload.topicId); return; }
+    // 4.175.0 (Orion 9a54f7b2): the manifest may not outgrow what the header
+    // admitted, on any round, indexed or not, and an id may not come twice.
+    // Checked BEFORE anything is pinned.
+    const hb = p.header?.bodies | 0, hd = p.header?.dels | 0;
+    if (p.manifest.bodies.length + slice.bodies.length > hb || p.manifest.dels.length + slice.dels.length > hd) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-overrun', payload.topicId); return; }
+    { const seen = new Set(p.manifest.bodies); for (const id of slice.bodies) { if (seen.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-duplicate', payload.topicId); return; } seen.add(id); } }
+    // r5 (Aster cfff56e4 #2): one id may not be BOTH a body and a deletion in a
+    // round's manifest. No honest export holds both: a body cached over its
+    // tombstone removes the tombstone (_tombstoneCommit). A manifest that
+    // carries both would have W deliver a body and then retract it on a bare
+    // marker, so the round is refused before this frame changes anything.
+    {
+      const mb = new Set(p.manifest.bodies), md = new Set(p.manifest.dels), sb = new Set(slice.bodies);
+      for (const id of slice.dels) if (mb.has(id) || sb.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-body-and-del', payload.topicId); return; }
+      // Orion 0b6f60b5: a deletion id may not come twice either.
+      { const seenD = new Set(md); for (const id of slice.dels) { if (seenD.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-duplicate', payload.topicId); return; } seenD.add(id); } }
+      for (const id of slice.bodies) if (md.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-body-and-del', payload.topicId); return; }
+    }
+    // 4.175.0: a round admitted on its index takes only the ids it named.
+    if (p.admitIdx) {
+      for (const id of slice.bodies) if (!p.admitIdx.has(admitKey(id))) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'id-outside-index', payload.topicId); return; }
+    }
+    // r3 (Aster 233d2c56, Orion 8c5c486f): the bodies and deletions the frame
+    // CARRIES must be the ones its slice declares, and the bodies it would add
+    // must fit what was admitted and both caps, all BEFORE any mutation.
+    {
+      const decl = new Set(slice.bodies), declDels = new Set(slice.dels);
+      const msgs = Array.isArray(payload.msgs) ? payload.msgs : [], dels = Array.isArray(payload.dels) ? payload.dels : [];
+      for (const m of msgs) if (!m || !decl.has(m.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-body-undeclared', payload.topicId); return; }
+      for (const d of dels) if (!d || !declDels.has(d.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-del-undeclared', payload.topicId); return; }
+      let newN = 0, newB = 0;
+      for (const m of msgs) if (!role.cacheIds.has(m.msgId) && !p.added.has(m.msgId)) { newN++; newB += (typeof m.json === 'string' ? m.json.length : 0) + 80; }
+      if (p.admitIdx && p.added.size + newN > p.netBodies) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'over-admitted', payload.topicId); return; }
+      // r4 (Aster 225abe6d): THE FRAME AND THE WRITE RESERVE DO NOT SHARE ROOM.
+      // The check counts the cache, every body a frame has checked in but not yet
+      // committed (pending), this frame's new bodies, and the UNUSED write
+      // reserve. An ordinary write during the awaits below moves one unit from
+      // the reserve to the cache, so the sum is unchanged and the frame's commit
+      // still fits: neither writer can spend the other's room. r3 compared the
+      // frame against the cache alone, so a frame could fill the reserve's room
+      // and the next accepted write was evicted as the only unpinned entry.
+      const pend = (role.merge.pending ||= { entries: 0, bytes: 0 });
+      const rsv = role.merge.reserve || { entries: 0, bytes: 0 };
+      if (role.cache.length + pend.entries + newN + Math.max(0, rsv.entries) > this._cacheMax
+        || role.cacheBytes + pend.bytes + newB + Math.max(0, rsv.bytes) > this._cacheBytes) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'ingest-over-cap', payload.topicId); return; }
+      pend.entries += newN; pend.bytes += newB;
+      p.framePend = { entries: newN, bytes: newB };
+      p.frameRoom = { entries: newN, bytes: newB };                      // r5: counted once, in pending, while this frame awaits
+    }
     for (const id of slice.bodies) { role.merge.pins.add(id); p.manifest.bodies.push(id); }
     for (const id of slice.dels) { role.merge.pins.add(id); p.manifest.dels.push(id); }   // a manifest tombstone is pinned too: it must be active at the ack and until completion
     const cut = this._cutCapture(role);
-    const delsOk = await this._applyDels(role, topicBig, payload.dels, cut);
-    const tally = delsOk ? await this._ingestStampedBatch(role, payload.msgs, cut) : { sent: (payload.msgs || []).length, held: 0, rejected: (payload.msgs || []).length, refused: true };
+    const inserted = new Set();                                          // r4: what this frame's ingest itself cached
+    const mine = p.framePend; p.framePend = null;
+    let delsOk = false, tally;
+    try {
+      delsOk = await this._mergeApplyDels(role, topicBig, p, payload.dels, cut);
+      tally = delsOk ? await this._ingestStampedBatch(role, payload.msgs, cut, inserted) : { sent: (payload.msgs || []).length, held: 0, rejected: (payload.msgs || []).length, refused: true };
+    } finally {
+      const pd = role.merge?.pending;                                    // the room is released whether the frame committed or not
+      if (pd && mine) { pd.entries = Math.max(0, pd.entries - mine.entries); pd.bytes = Math.max(0, pd.bytes - mine.bytes); }
+      p.frameRoom = null; if (mine) p.bytesIn = (p.bytesIn | 0) + mine.bytes;
+    }
+    // r4: the round was aborted while this frame awaited. What the frame cached
+    // after the abort goes too, so W is left with its baseline and its own writes.
+    if (p.state === 'aborted') { this._mergeRemoveAdded(role, p, inserted); return; }
     // 4.174.0 (Orion 34331633): every await above can outlive the round. A sweep
     // may time the pull out meanwhile: it leaves openPulls and its pins are
     // rebuilt away. An orphaned round must neither pin nor ack.
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
+    for (const id of inserted) p.added.add(id);                          // rollback ownership: completed, round-owned insertions only
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
@@ -797,8 +1003,21 @@ export const mergeMachineMethods = {
     const man = payload.manifest || { bodies: 0, dels: 0, hash: null };
     const hash = await this._mergeManifestHash(p.manifest.bodies, p.manifest.dels);
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the same check after the hash
+    // r6 (Aster d2fa56e7): PLAN the staged markers before anything is decided.
+    // Planning verifies what a marker carries and mutates nothing. It is the
+    // last await of the round.
+    const plan = await this._mergePlanStaged(role, topicBig, p);
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the round ended while the plan awaited: nothing was applied
     let retained = 0, delsActive = 0;
     const now = this._now();
+    // r5 (Aster cfff56e4 #2): THE BARE MARKERS WAIT FOR THE VERDICT. The last
+    // frame passing its own checks does not make the round valid: the manifest
+    // counts and hash are checked here, and a short ack can still follow. So
+    // the verdict is computed FIRST, with each staged marker counted as the
+    // deletion it would become (a marker whose body W holds already counts, by
+    // the line below; one with no body here becomes a tombstone). Only a round
+    // that would ack FULL applies them. A round that will ack short applies
+    // none: they end with it. r4 applied them before the manifest was checked.
     // 4.174.0 LATEST-ONLY COVER: on a metric topic _cachePush keeps only the
     // newest snapshot, so a manifest body older than the newest W holds is
     // accounted for but never enters cacheIds. Counted here only if W STILL
@@ -807,14 +1026,66 @@ export const mergeMachineMethods = {
     // snapshot, W acks retained 0, L aborts on ack-short and stays root: a second
     // root that re-offers every verify interval for ever (prod 2026-12-20, six
     // metric topics, about 80 rounds an hour each).
-    let coverEntry = null;
-    if (role.latestOnly === true && p.superseded?.size) for (const e of role.cache) if (!coverEntry || (e.publishTs ?? 0) > (coverEntry.publishTs ?? 0)) coverEntry = e;
-    const newestHeld = coverEntry ? (coverEntry.publishTs ?? -Infinity) : -Infinity;
-    const covered = (id) => p.superseded?.has(id) === true && newestHeld >= p.superseded.get(id);
-    let usedCover = false;
-    for (const id of p.manifest.bodies) {
-      if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) retained++;
-      else if (covered(id)) { retained++; usedCover = true; }
+    let coverEntry = null, usedCover = false;
+    const countRetained = () => {
+      coverEntry = null; usedCover = false; let n = 0;
+      if (role.latestOnly === true && p.superseded?.size) for (const e of role.cache) if (!coverEntry || (e.publishTs ?? 0) > (coverEntry.publishTs ?? 0)) coverEntry = e;
+      const newestHeld = coverEntry ? (coverEntry.publishTs ?? -Infinity) : -Infinity;
+      const covered = (id) => p.superseded?.has(id) === true && newestHeld >= p.superseded.get(id);
+      for (const id of p.manifest.bodies) {
+        if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) n++;
+        else if (covered(id)) { n++; usedCover = true; }
+      }
+      return n;
+    };
+    retained = countRetained();
+    // Orion 0b6f60b5: the manifest W assembled must also be the one the HEADER
+    // promised at admission, where the header carries a hash.
+    const headerHashOk = typeof p.header?.hash !== 'string' || hash === p.header.hash;
+    const stagedIds = new Set(plan.map((d) => d.msgId));
+    let stagedDropped = false;                                         // r7: a round that dropped its markers did not deliver their deletions, so it is never full
+    {
+      // r6 (Aster d2fa56e7): NO AWAIT FROM HERE TO THE ACK. The markers were
+      // planned above (their claims verified, nothing mutated) and the round
+      // was re-checked after that await. From this line the verdict, the
+      // commit of the markers, the final count and the ack are one synchronous
+      // run on the same live round, so a marker can never be applied to a
+      // round that is then abandoned or acked short. The cut is asked FIRST:
+      // _applyKill refuses on nothing else that changes the count (a marker it
+      // declines leaves the body held, which counts as retained).
+      const cutNow = this._cutCapture(role);
+      const cutOk = this._cutHolds(role, cutNow);
+      let d0 = 0;
+      for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id) || (cutOk && stagedIds.has(id))) d0++;
+      // r7 (Aster 5142569e): RETENTION IS COUNTED IN THE STATE THE MARKERS WOULD
+      // LEAVE. On a latest-only topic a superseded manifest body is retained only
+      // by the newer body that covers it. If a staged marker retracts that
+      // cover, the body it covered is no longer retained: r6 counted the cover
+      // before the deletion, applied the deletion, and then acked short with
+      // neither snapshot held. So the count here leaves out, as a cover, every
+      // held body a staged marker names. If the round is not full in that
+      // state, no marker is applied and the round is acked short.
+      let plannedRetained = retained;
+      if (plan.length) {
+        const gone = new Set(plan.filter((d) => role.cacheIds.has(d.msgId)).map((d) => d.msgId));
+        let cov = null;
+        if (role.latestOnly === true && p.superseded?.size) for (const e of role.cache) { if (gone.has(e.msgId)) continue; if (!cov || (e.publishTs ?? 0) > (cov.publishTs ?? 0)) cov = e; }
+        const newest = cov ? (cov.publishTs ?? -Infinity) : -Infinity;
+        plannedRetained = 0;
+        for (const id of p.manifest.bodies) {
+          if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) plannedRetained++;   // held, or retracted and then held by its tombstone
+          else if (p.superseded?.has(id) === true && newest >= p.superseded.get(id)) plannedRetained++;
+        }
+      }
+      const wouldFull = plannedRetained === man.bodies && d0 === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk;
+      p.stagedDels = null;
+      if (plan.length && !wouldFull) stagedDropped = true;
+      if (plan.length && wouldFull) {
+        for (const dd of plan) this._applyKill(role, topicBig, dd, cutNow);
+        retained = countRetained();                                      // a marker may have retracted a body; it then counts by its tombstone
+      } else if (plan.length) {
+        this._log('warn', 'merge-staged-dels-dropped', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), n: plan.length });
+      }
     }
     // THE COVER IS THE ROUND'S (Aster 64a66daf, Orion 2febed42): an ack that
     // counted a superseded body leans on the entry that covers it, and that entry
@@ -823,7 +1094,7 @@ export const mergeMachineMethods = {
     // ack could outlive its cover under cache pressure.
     if (usedCover && coverEntry && role.merge) { p.cover = coverEntry.msgId; role.merge.pins.add(coverEntry.msgId); }
     for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id)) delsActive++;   // 4.131.0 (Orion): a del superseded by a held republication is retained, as on the bodies line
-    const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash;
+    const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk && !stagedDropped;
     p.state = 'acked'; p.tS = now; p.hash = hash; p.full = full;
     this._route(idBig(p.loser), T.REPLAYACK, { topicId: payload.topicId, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, retained, delsActive, hash, disposition: full ? 'full' : 'short' });
     this._log(full ? 'info' : 'warn', 'merge-acked', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), retained, delsActive, bodies: man.bodies, dels: man.dels, full, frames: p.framesIn });

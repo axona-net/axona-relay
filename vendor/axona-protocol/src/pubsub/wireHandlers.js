@@ -1009,14 +1009,14 @@ export const wireHandlersMethods = {
   // honestly claim to account for; `rejected` is what it dropped. Callers that
   // confirm receipt (HANDOFF → HANDOFFACK) MUST report these rather than the
   // bare fact that the loop finished.
-  async _ingestStampedBatch(role, msgs, cut = null) {
+  async _ingestStampedBatch(role, msgs, cut = null, inserted = null) {
     let n = 0, held = 0, rejected = 0, refused = false;
     const superseded = [];                             // 4.174.0: [{ msgId, publishTs }] held as covered, not cached
     const list = Array.isArray(msgs) ? msgs : [];
     for (const m of list) {
       if (refused) { rejected++; continue; }           // a refusal at the cut marks the whole transfer (dual-root 4(d))
       if (m && typeof m.json === 'string' && Number.isFinite(m.publishTs)) {
-        const r = await this._ingestStamped(role, m, cut);
+        const r = await this._ingestStamped(role, m, cut, inserted);
         if (r === 'held') held++;
         else if (r === 'superseded') { held++; superseded.push({ msgId: m.msgId, publishTs: m.publishTs }); }
         else { rejected++; if (r === 'refused') refused = true; }
@@ -1049,7 +1049,7 @@ export const wireHandlersMethods = {
   //   'refused'  — refused AT THE CUT (dual-root 4(d)): the role was cut or
   //                demoted while this ingest awaited; counted as rejected and
   //                the batch applies nothing further.
-  async _ingestStamped(role, m, cut = null) {
+  async _ingestStamped(role, m, cut = null, inserted = null) {
     let env;
     try { env = JSON.parse(m.json); } catch { this._log('warn', 'drop-malformed-stamped', { msgId: String(m?.msgId).slice(0, 12) }); return 'rejected'; }
     const v = await verifyEnvelope(env);                                 // B-4 still applies
@@ -1075,8 +1075,26 @@ export const wireHandlersMethods = {
       return 'unvouched';
     }
     if (tv?.kind === 'suppress') { if (tv.viaClaim) this._promoteClaim(role, m.msgId, tv); return 'held'; }   // killed → don't resurrect via replay-up (verified above)
+    // 4.175.0 r5 (Aster cfff56e4 #1): THE RESERVATION IS THE ROLE'S. While an
+    // inbound merge pull holds its reserve, a stamped import that is not that
+    // merge's own frame (a HANDOFF, a replay-up) is checked HERE, at the cache
+    // commit, against everything the reservation speaks for. One that does not
+    // fit is refused as a cut refusal is: the batch stops, a HANDOFF sends no
+    // ack, and the leaver retries elsewhere. A merge frame passes `inserted`
+    // and has already checked its own room in.
+    if (!inserted && role.merge?.reserve) {
+      const sp = this._mergeRoomSpoken(role);
+      if (sp && (role.cache.length + 1 + sp.entries > this._cacheMax || role.cacheBytes + m.json.length + 80 + sp.bytes > this._cacheBytes)) {
+        this._log('warn', 'refused-merge-room', { topic: idHex(role.topicId).slice(0, 12), msgId: String(m.msgId).slice(0, 12), cache: role.cache.length, spoken: sp.entries, cacheMax: this._cacheMax });
+        return 'refused';
+      }
+    }
     const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
     if (!pushed) return 'refused';
+    // 4.175.0 r4 (Aster 225abe6d): the caller's record of what THIS call put in
+    // the cache. 'held' alone cannot say it: a body another writer cached while
+    // this call awaited its signature check returns 'held' above, and is not ours.
+    if (inserted && pushed !== 'superseded' && role.cacheIds.has(m.msgId)) inserted.add(m.msgId);
     if (tv && role.cacheIds.has(m.msgId)) this._tombstoneCommit(role, m.msgId, tv);   // revoke or supersede, only once cached (Orion D3)
     // Phase 3 shadow: observe the VERIFIED body (env passed verifyEnvelope + the
     // topic-binding check above) if it survived the cache write. The observer

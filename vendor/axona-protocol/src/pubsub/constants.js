@@ -591,3 +591,19 @@ export const MERGE_RETENTION_MS     = MERGE_TIMEOUT_MS + 2 * FUTURE_TOLERANCE_MS
 export const MERGE_OFFER_TIMEOUT_MS = 2 * HANDOFF_ACK_MAX_MS;   // an OFFER unanswered for this long: the winner is legacy or gone (fallback, d4)
 export const MERGE_WRITE_RESERVE_ENTRIES = 64;                  // W's own writes during a round draw on this reserve, fail closed past it
 export const MERGE_WRITE_RESERVE_BYTES   = 1024 * 1024;
+// 4.175.0 NET-NEW ADMISSION (Region Map v0.12 open question 14). A merge header
+// lists its bodies so the winner counts exactly what it lacks, and the round is
+// bound to that list. Each id travels as admitKey(id): its first 128 bits in
+// base64url, 22 characters. A match on 128 bits of a SHA-256 message id is
+// exact for any accident and needs about 2^128 work to forge. 1024 keys are
+// about 26 KB, inside WIRE_PACK_BODY (32 KiB less the 4 KiB route reserve);
+// the loser measures the header and leaves the index out if it does not fit,
+// and past ADMIT_INDEX_MAX ids, where W counts the whole export as before.
+export const ADMIT_INDEX_MAX    = CACHE_MAX;
+export const ADMIT_KEY_RE       = /^[A-Za-z0-9_-]{22}$/;
+export function admitKey(msgId) {
+  const hex = String(msgId).slice(0, 32);
+  let bin = '';
+  for (let i = 0; i < 32; i += 2) bin += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
