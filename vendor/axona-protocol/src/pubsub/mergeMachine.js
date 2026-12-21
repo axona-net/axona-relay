@@ -784,16 +784,44 @@ export const mergeMachineMethods = {
     const cut = this._cutCapture(role);
     const delsOk = await this._applyDels(role, topicBig, payload.dels, cut);
     const tally = delsOk ? await this._ingestStampedBatch(role, payload.msgs, cut) : { sent: (payload.msgs || []).length, held: 0, rejected: (payload.msgs || []).length, refused: true };
+    // 4.174.0 (Orion 34331633): every await above can outlive the round. A sweep
+    // may time the pull out meanwhile: it leaves openPulls and its pins are
+    // rebuilt away. An orphaned round must neither pin nor ack.
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
+    for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
     p.cursor = payload.lastCursor == null ? p.cursor : String(payload.lastCursor);
     if (payload.more) { this._mergePull(topicBig, role, corr, p.cursor); return; }
     // TERMINAL: the retention check against the manifest, at ack time.
     const man = payload.manifest || { bodies: 0, dels: 0, hash: null };
     const hash = await this._mergeManifestHash(p.manifest.bodies, p.manifest.dels);
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the same check after the hash
     let retained = 0, delsActive = 0;
     const now = this._now();
-    for (const id of p.manifest.bodies) if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) retained++;
+    // 4.174.0 LATEST-ONLY COVER: on a metric topic _cachePush keeps only the
+    // newest snapshot, so a manifest body older than the newest W holds is
+    // accounted for but never enters cacheIds. Counted here only if W STILL
+    // holds a body at least as new at ack time; otherwise L kept the only cover
+    // and the ack stays short, as before. Without this, L offers one superseded
+    // snapshot, W acks retained 0, L aborts on ack-short and stays root: a second
+    // root that re-offers every verify interval for ever (prod 2026-12-20, six
+    // metric topics, about 80 rounds an hour each).
+    let coverEntry = null;
+    if (role.latestOnly === true && p.superseded?.size) for (const e of role.cache) if (!coverEntry || (e.publishTs ?? 0) > (coverEntry.publishTs ?? 0)) coverEntry = e;
+    const newestHeld = coverEntry ? (coverEntry.publishTs ?? -Infinity) : -Infinity;
+    const covered = (id) => p.superseded?.has(id) === true && newestHeld >= p.superseded.get(id);
+    let usedCover = false;
+    for (const id of p.manifest.bodies) {
+      if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) retained++;
+      else if (covered(id)) { retained++; usedCover = true; }
+    }
+    // THE COVER IS THE ROUND'S (Aster 64a66daf, Orion 2febed42): an ack that
+    // counted a superseded body leans on the entry that covers it, and that entry
+    // may have arrived after header admission, so it is in neither the baseline
+    // nor the manifest pins. Pin it to THIS round until the round ends, or a full
+    // ack could outlive its cover under cache pressure.
+    if (usedCover && coverEntry && role.merge) { p.cover = coverEntry.msgId; role.merge.pins.add(coverEntry.msgId); }
     for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id)) delsActive++;   // 4.131.0 (Orion): a del superseded by a held republication is retained, as on the bodies line
     const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash;
     p.state = 'acked'; p.tS = now; p.hash = hash; p.full = full;
@@ -826,6 +854,7 @@ export const mergeMachineMethods = {
       for (const id of p.baseline || []) keep.add(id);
       for (const id of p.manifest?.bodies || []) keep.add(id);
       for (const id of p.manifest?.dels || []) keep.add(id);
+      if (p.cover) keep.add(p.cover);                     // 4.174.0: the entry a full ack leaned on
     }
     for (const m of role.sync?.openMerges?.values?.() ?? []) {
       if (m === ending || !(m.deferPinned || m.state === 'completed')) continue;
@@ -835,6 +864,7 @@ export const mergeMachineMethods = {
     mg.pins.clear();
     for (const id of keep) mg.pins.add(id);
     if (!reserve) mg.reserve = null;
+    this._latestOnlyTrim(role);                           // 4.174.0 (Orion 2febed42): released pins let a metric cache shrink back now
   },
 
   // ── step 5 (L): the terminal ack; the lease; the flip with the token ───

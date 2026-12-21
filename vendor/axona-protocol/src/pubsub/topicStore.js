@@ -20,6 +20,7 @@ import {
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { isMetricTopicName } from './metrics.js';
+import { deriveTopicIdBig } from './post.js';
 import { verifyKill } from './kill.js';
 import { canonical } from './post.js';
 
@@ -52,7 +53,10 @@ export const topicStoreMethods = {
     if (role.latestOnly === true) {
       let newest = null;
       for (const e of role.cache) if (!newest || e.publishTs > newest.publishTs) newest = e;
-      if (newest && (entry.publishTs ?? 0) <= newest.publishTs) return true;   // superseded on arrival
+      // superseded on arrival. 4.174.0: say so. The value is truthy, so a caller
+      // that only asks "refused?" is unchanged; the merge ack uses it to count
+      // this body as covered by the newer one held (see _mergeIngestFrame).
+      if (newest && (entry.publishTs ?? 0) <= newest.publishTs) return 'superseded';
     }
     entry.bytes = (entry.json ? entry.json.length : 0) + 80;
     role.cache.push(entry);
@@ -94,21 +98,35 @@ export const topicStoreMethods = {
     // every other UNPINNED entry goes. Pins (dual-root 4(d)) are exempt as they
     // are from the caps; this also trims history held from before the role knew
     // it was a metric topic.
-    if (role.latestOnly === true && role.cache.length > 1) {
-      for (let i = role.cache.length - 2; i >= 0; i--) {
-        const old = role.cache[i];
-        if (held(old.msgId)) continue;
-        role.cache.splice(i, 1);
-        role.cacheIds.delete(old.msgId);
-        role.cacheBytes -= old.bytes;
-        if (this._tombAuthority) this._taObserveEvict(role, old.msgId);
-      }
-    }
+    this._latestOnlyTrim(role);
     // NOTE: the body OBSERVE is NOT here — a cache write is not a local
     // verification, and _cachePush is also reached from the relay _onDeliver path
     // (unverified). Body observation is driven from the verified ingress
     // (_ingestPublish / _ingestStamped) with a cache-survival guard.
     return true;
+  },
+
+  // LATEST-ONLY TRIM (4.174.0, factored out of _cachePush). On a metric role,
+  // keep the NEWEST entry and every entry a merge round pins or holds in
+  // custody; drop the rest. Called after a cache push and when a round's pins
+  // are rebuilt, so a cache that grew while pins held it shrinks back at once
+  // (Orion 2febed42).
+  _latestOnlyTrim(role) {
+    if (role?.latestOnly !== true || role.cache.length <= 1) return;
+    const pins = role.merge?.pins;
+    const custody = role.merge?.custody;
+    let newest = 0;
+    for (let i = 1; i < role.cache.length; i++) if ((role.cache[i].publishTs ?? 0) > (role.cache[newest].publishTs ?? 0)) newest = i;
+    for (let i = role.cache.length - 1; i >= 0; i--) {
+      if (i === newest) continue;
+      const old = role.cache[i];
+      if ((pins && pins.has(old.msgId)) || (custody && custody.has(old.msgId))) continue;
+      role.cache.splice(i, 1);
+      if (i < newest) newest--;
+      role.cacheIds.delete(old.msgId);
+      role.cacheBytes -= old.bytes;
+      if (this._tombAuthority) this._taObserveEvict(role, old.msgId);
+    }
   },
 
   // Decide ONCE per role whether it holds a metric topic (axona:metric:<id>),
@@ -119,6 +137,30 @@ export const topicStoreMethods = {
   _noteMetricRole(role, desc) {
     if (!role || role.latestOnly !== undefined) return;
     role.latestOnly = isMetricTopicName(desc?.name);
+  },
+
+  // 4.174.0 (Orion 34331633 1B): a LEAF reader holds no role, so the relay's
+  // latest-only gate never runs and an older snapshot reaching it (an
+  // out-of-order DELIVER, a stale root's replay) went to the app. Decided ONCE
+  // per subscription, from a body whose descriptor DERIVES to this topic id:
+  // the id is a hash of the name, so the binding proves the name, as at a role.
+  // The answer lives ON THE SUBSCRIPTION RECORD (Aster 127b0715): it goes with
+  // unsubscribe and with any re-subscribe, and holds nothing for a topic this
+  // node no longer reads. Returns true, false, or undefined while undecided.
+  async _leafLatestOnly(topicBig, json) {
+    const sub = this.mySubscriptions.get(topicBig);
+    if (!sub) return undefined;
+    if (sub.latestOnly !== undefined) return sub.latestOnly;
+    let lo;
+    try {
+      const d = JSON.parse(json)?.topic;
+      if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) lo = isMetricTopicName(d.name);
+    } catch { /* undecided: delivered as an ordinary topic until a bound body arrives */ }
+    // The await above can outlive the subscription: record only on the SAME
+    // record that asked, and answer undecided if it is gone or replaced.
+    if (this.mySubscriptions.get(topicBig) !== sub) return undefined;
+    if (lo !== undefined) sub.latestOnly = lo;
+    return lo;
   },
 
   _expireCache(role, now) {
@@ -154,9 +196,22 @@ export const topicStoreMethods = {
     if (role.superseded) for (const [msgId, s] of role.superseded) if ((s?.exp ?? 0) <= now) role.superseded.delete(msgId);   // 4.131.0: swept with the tombstones (Orion e47eb97c)
   },
 
+  // The entry a reader is given as "the newest". The cache is in ARRIVAL order,
+  // so for an ordinary topic that is the last entry, as before. 4.174.0 (Orion
+  // 34331633): a latest-only cache may hold an OLDER snapshot that a merge round
+  // pins or custody keeps; it is kept for the round, and never served as
+  // current. There the newest is the highest stamp.
+  _newestEntry(role) {
+    if (!role || !role.cache.length) return null;
+    if (role.latestOnly !== true) return role.cache[role.cache.length - 1];
+    let n = role.cache[0];
+    for (const e of role.cache) if ((e.publishTs ?? 0) > (n.publishTs ?? 0)) n = e;
+    return n;
+  },
+
   // My cache high-water = the newest stamp I hold (or have emitted, as root).
   _highWater(role) {
-    return Math.max(role.lastTs || 0, role.cache.length ? role.cache[role.cache.length - 1].publishTs : 0);
+    return Math.max(role.lastTs || 0, this._newestEntry(role)?.publishTs ?? 0);
   },
 
   // My cache low-water = the OLDEST stamp I hold; 0 when empty. Advertised on
@@ -429,7 +484,7 @@ export const topicStoreMethods = {
   // delivery, and the seeded subscription floor.
   _sinceFor(topicBig) {
     const role = this.axonRoles.get(topicBig);
-    const relay = (role && role.cache.length) ? role.cache[role.cache.length - 1].publishTs : 0;
+    const relay = this._newestEntry(role)?.publishTs ?? 0;
     const seen  = this._lastSeenTsByTopic.get(topicBig);
     const sub   = this.mySubscriptions.get(topicBig)?.since;
     return Math.max(relay, Number.isFinite(seen) ? seen : 0, Number.isFinite(sub) ? sub : 0);

@@ -416,7 +416,12 @@ export const syncEngineMethods = {
         // UNION_AT_ROOT — the cohort anti-entropy contract: co-hosting roots
         // converge to the union of cache+tombstones. We keep our claim.
         const cut = this._cutCapture(mine);
-        if (await this._applyDels(mine, topicBig, payload.dels, cut)) await this._ingestStampedBatch(mine, payload.msgs, cut);
+        if (await this._applyDels(mine, topicBig, payload.dels, cut)) {
+          const tally = await this._ingestStampedBatch(mine, payload.msgs, cut);
+          // 4.174.0 (Orion 34331633): the same verified-superseded record as the
+          // backup path below, so a co-hosting root's answer counts them too.
+          if (tally?.superseded?.length) (this._replicaSuperseded ??= new WeakMap()).set(payload, new Map(tally.superseded.map((x) => [x.msgId, x.publishTs])));
+        }
         return;
       }
       if (!this._rootReplicas) return;                  // backup duty disabled on this node
@@ -501,7 +506,13 @@ export const syncEngineMethods = {
       if (!role) { role = makeRole(topicBig, false, this._now()); this.axonRoles.set(topicBig, role); }
       this._rootClaim.becomeBackup(topicBig, role, from, gen, this._topicLifetime && Number.isFinite(payload.issuedAt) ? payload.issuedAt : null);   // nature transition (I-10)
       const cut = this._cutCapture(role);
-      if (await this._applyDels(role, topicBig, payload.dels, cut, this._topicLifetime ? (gen || role.standbyGen || null) : null)) await this._ingestStampedBatch(role, payload.msgs, cut);   // the grant's deletions belong to the appointment's generation (X1)
+      if (await this._applyDels(role, topicBig, payload.dels, cut, this._topicLifetime ? (gen || role.standbyGen || null) : null)) {
+        const tally = await this._ingestStampedBatch(role, payload.msgs, cut);
+        // 4.174.0 (Orion 2febed42 C, Aster eefe84db): the bodies THIS push carried that
+        // ingest VERIFIED and found superseded on a latest-only role, keyed to this
+        // payload object, so _replicaRetained can count them and nothing else.
+        if (tally?.superseded?.length) (this._replicaSuperseded ??= new WeakMap()).set(payload, new Map(tally.superseded.map((x) => [x.msgId, x.publishTs])));
+      }   // the grant's deletions belong to the appointment's generation (X1)
       // SUBSCRIBER-LIST REPLICATION: stash the principal's subscriber list so a
       // promoted backup can re-adopt them into its fanout + replay (rootClaim._set).
       // STORED, not applied — a backup serves nobody until it becomes root.

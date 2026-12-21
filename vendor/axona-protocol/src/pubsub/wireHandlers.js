@@ -1011,12 +1011,15 @@ export const wireHandlersMethods = {
   // bare fact that the loop finished.
   async _ingestStampedBatch(role, msgs, cut = null) {
     let n = 0, held = 0, rejected = 0, refused = false;
+    const superseded = [];                             // 4.174.0: [{ msgId, publishTs }] held as covered, not cached
     const list = Array.isArray(msgs) ? msgs : [];
     for (const m of list) {
       if (refused) { rejected++; continue; }           // a refusal at the cut marks the whole transfer (dual-root 4(d))
       if (m && typeof m.json === 'string' && Number.isFinite(m.publishTs)) {
         const r = await this._ingestStamped(role, m, cut);
-        if (r === 'held') held++; else { rejected++; if (r === 'refused') refused = true; }
+        if (r === 'held') held++;
+        else if (r === 'superseded') { held++; superseded.push({ msgId: m.msgId, publishTs: m.publishTs }); }
+        else { rejected++; if (r === 'refused') refused = true; }
       } else {
         // Shape guard. Previously skipped with NO log at all — the most silent
         // of the drop paths, and indistinguishable from success to the leaver.
@@ -1027,7 +1030,7 @@ export const wireHandlersMethods = {
         await new Promise(r => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
       }
     }
-    return { sent: list.length, held, rejected, refused };
+    return { sent: list.length, held, rejected, refused, superseded };
   },
 
   // Returns an OUTCOME, consumed by _ingestStampedBatch's tally:
@@ -1040,6 +1043,9 @@ export const wireHandlersMethods = {
   // rejected half a batch acked identically to one that took all of it, and the
   // leaver then exempted the topic from retry AND cohort spray — dropping the
   // last copy of exactly the rejected messages.
+  //   'superseded' — 4.174.0: held as 'held' is, but a latest-only body older
+  //                than the newest held, so NOT in cacheIds. The batch tallies
+  //                it as held and lists it, so a merge ack can count it.
   //   'refused'  — refused AT THE CUT (dual-root 4(d)): the role was cut or
   //                demoted while this ingest awaited; counted as rejected and
   //                the batch applies nothing further.
@@ -1069,7 +1075,8 @@ export const wireHandlersMethods = {
       return 'unvouched';
     }
     if (tv?.kind === 'suppress') { if (tv.viaClaim) this._promoteClaim(role, m.msgId, tv); return 'held'; }   // killed → don't resurrect via replay-up (verified above)
-    if (!this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut)) return 'refused';
+    const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
+    if (!pushed) return 'refused';
     if (tv && role.cacheIds.has(m.msgId)) this._tombstoneCommit(role, m.msgId, tv);   // revoke or supersede, only once cached (Orion D3)
     // Phase 3 shadow: observe the VERIFIED body (env passed verifyEnvelope + the
     // topic-binding check above) if it survived the cache write. The observer
@@ -1084,6 +1091,14 @@ export const wireHandlersMethods = {
     this._confirmPending(role.topicId, m.msgId);
     if (m.publishTs > role.lastTs) role.lastTs = m.publishTs;            // continue stamping above recovered history
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
+    // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
+    // the newest held was NOT cached. It stops here: no fan-out and no app
+    // delivery of a stale value over the newer one already sent. The high-water
+    // marks above DO move first (Aster 6c0f7582): two roots stamp independent
+    // counters before a merge, so an older snapshot can carry the higher seq,
+    // and the next publish here must stamp above it. The pending confirm above
+    // stays: the body did reach a holder.
+    if (pushed === 'superseded') return 'superseded';
     this._fanout(role, { json: m.json, publishTs: m.publishTs, msgId: m.msgId, seq: m.seq }, null);
     this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
     return 'held';
@@ -1235,8 +1250,19 @@ export const wireHandlersMethods = {
     const rd = payload.rd;
     const drop = () => { role.replicaChain = null; return false; };
     if (how !== 'inline' || !fromHex || !Number.isFinite(rd.hw)) return drop();
+    // 4.174.0 (Orion 2febed42 C, Aster eefe84db): on a latest-only role a body
+    // this push carried counts as retained when ingest VERIFIED it in this very
+    // push and found it superseded, AND a body at least as new is still held
+    // now. The raw frame's timestamp is never enough: an item that failed its
+    // envelope, topic or generation check is not in the set and is not covered.
+    const sup = this._replicaSuperseded?.get(payload) ?? null;
+    const newestHeld = (sup && role.latestOnly === true)
+      ? role.cache.reduce((t, e) => Math.max(t, e.publishTs ?? -Infinity), -Infinity) : -Infinity;
     for (const m of (Array.isArray(payload.msgs) ? payload.msgs : [])) {
-      if (!m || !(role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId))) return drop();
+      if (!m) return drop();
+      if (role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId)) continue;
+      if (sup && sup.has(m.msgId) && newestHeld >= sup.get(m.msgId)) continue;
+      return drop();
     }
     // DELETIONS TOO (Aster 650e31bf). Every push carries the sender's active
     // deletion records, and the eager kill path confirms a kill on this answer.
@@ -1436,7 +1462,13 @@ export const wireHandlersMethods = {
             if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) this._noteMetricRole(role, d);
           } catch { /* undecided: cached as an ordinary topic until a bound body arrives */ }
         }
-        this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
+        const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
+        // 4.174.0 (Orion 2febed42 B, Aster eefe84db): a latest-only body older
+        // than the newest held was not cached. Keep the edge receipt; send it on
+        // to no child and to no app. seq does NOT move here (Aster 127b0715,
+        // Orion 9f6c6eb6): this path is unverified and the body is discarded.
+        // The counter is recovered on VERIFIED stamped ingest (_ingestStamped).
+        if (pushed === 'superseded') { this._edgeRecv(m.msgId, lc(payload.from)); continue; }
         if (tv) {                                        // a tombstone stood: it falls only with a cached body (Orion D3)
           if (!role.cacheIds.has(m.msgId)) continue;     // not cached: no fan-out, no app delivery, the tombstone stands
           this._tombstoneCommit(role, m.msgId, tv);
@@ -1445,6 +1477,15 @@ export const wireHandlersMethods = {
         this._fanout(role, m, lc(payload.from));       // exclude the sender (m carries seq)
       }
       this._edgeRecv(m.msgId, lc(payload.from));   // edge-join receipt: from=upstream sender, to=self (Aster c755397a)
+      // 4.174.0 (Orion 34331633 1B): on a latest-only topic a snapshot no newer
+      // than the newest this app has seen goes no further. A leaf decides the
+      // class from a bound descriptor; a relay reads its role (Orion ab2c3712:
+      // a merge-pinned older snapshot already in cacheIds skips the cache block
+      // above, and must not reach this node's own app either).
+      if (this.mySubscriptions.has(topicBig) && (role ? role.latestOnly === true : await this._leafLatestOnly(topicBig, m.json) === true)) {
+        const prev = this._lastSeenTsByTopic.get(topicBig);
+        if (Number.isFinite(prev) && Number.isFinite(m.publishTs) && m.publishTs <= prev) continue;
+      }
       this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq);
     }
     return 'consumed';
@@ -1489,7 +1530,11 @@ export const wireHandlersMethods = {
         { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: batch, ...gx });
       batch = []; bytes = 0;
     };
-    for (const c of role.cache) {
+    // 4.174.0 (Orion 34331633): a latest-only topic replays its newest snapshot
+    // only. An older one a merge pins or custody keeps is held for the round; it
+    // is never sent to a reader over the newer.
+    const replayed = role.latestOnly === true ? [this._newestEntry(role)].filter(Boolean) : role.cache;
+    for (const c of replayed) {
       if (c.publishTs <= sinceTs) continue;
       // 4.164.0: the batch is budgeted by what it costs ON THE WIRE (UTF-8 bytes,
       // the body's escaping included), to the frame target. It was 96 KiB of
@@ -1502,7 +1547,7 @@ export const wireHandlersMethods = {
       bytes += cost;
     }
     if (latest && role.cache.length) {               // ensure the current value rides along
-      const newest = role.cache[role.cache.length - 1];
+      const newest = this._newestEntry(role);
       if (!inBatch.has(newest.msgId)) {
         const e = { json: newest.json, publishTs: newest.publishTs, msgId: newest.msgId, seq: newest.seq };
         if (batch.length && bytes + wireEntryBytes(e) > room) flush();
@@ -1541,9 +1586,10 @@ export const wireHandlersMethods = {
 
   _replayLocal(role, sinceTs, latest = false) {
     const seen = new Set();
-    for (const c of role.cache) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq); seen.add(c.msgId); }
+    const replayed = role.latestOnly === true ? [this._newestEntry(role)].filter(Boolean) : role.cache;   // 4.174.0: as _replayTo
+    for (const c of replayed) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq); seen.add(c.msgId); }
     if (latest && role.cache.length) {               // since:'latest' — newest regardless of age
-      const newest = role.cache[role.cache.length - 1];
+      const newest = this._newestEntry(role);
       if (!seen.has(newest.msgId)) this._deliverToApp(role.topicId, newest.json, newest.msgId, newest.publishTs, newest.seq);
     }
     // kills replay alongside the cache (exactly-once on the kill-specific key).
@@ -1946,14 +1992,14 @@ export const wireHandlersMethods = {
     // early-answer (nothing on hand) — it forwards so a populated node / the root answers.
     if (role && role.cache.length) {
       const hit = payload.postHash ? role.cache.find(c => c.msgId === payload.postHash)
-                                   : role.cache[role.cache.length - 1];
+                                   : this._newestEntry(role);
       if (hit) { this._answerPull(payload, hit, meta); return 'consumed'; }
     }
     const d = this._topicDecision(payload, meta);
     if (d === 'forward') return;
     if (d === 'reroute') { this._reroute(T.PULL, payload); return 'consumed'; }
     // Terminus (root/closest) fall-through: answer if we hold it, else a genuine null.
-    const hit = role ? (payload.postHash ? role.cache.find(c => c.msgId === payload.postHash) : role.cache[role.cache.length - 1]) : null;
+    const hit = role ? (payload.postHash ? role.cache.find(c => c.msgId === payload.postHash) : this._newestEntry(role)) : null;
     this._answerPull(payload, hit || null, meta);
     return 'consumed';
   },
