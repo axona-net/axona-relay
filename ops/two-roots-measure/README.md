@@ -13,6 +13,11 @@ Kernel under test: `axona-protocol` branch `feat/two-roots-one-winner`.
 
 Not here yet: the probe publisher and reader, and the run controller.
 
-Not validated: that a relay started with `--import` resolves the same
-`AxonaManager` module the switch wraps. That needs a relay process and has
-not been tried.
+Module identity, checked from a relay working directory WITHOUT starting a
+relay: the relay reaches the kernel through `vendor/axona-protocol/src/index.js`;
+with the preload, that entry point's `AxonaManager` is the same class object the
+switch wrapped (`sameClass: true`). The preload writes whether it attached to
+`TWO_ROOTS_FAULT_STATUS` and to stderr, and never stops a process from starting:
+in a directory with no kernel it reports `installed: false` and the process runs.
+
+Still not shown: a running relay under the switch. That needs a relay process.

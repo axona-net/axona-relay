@@ -116,15 +116,37 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
 }
 
 // PRELOAD USE:  node --import /abs/path/fault-switch.mjs src/index.js
-// Only when TWO_ROOTS_FAULT_CONTROL is set. It wraps the AxonaManager the
-// relay itself resolves, from the relay's own working directory.
+// Only when TWO_ROOTS_FAULT_CONTROL is set and TWO_ROOTS_FAULT_PRELOAD=1.
+//
+// WHICH MODULE. A relay does not import the kernel as a package: it VENDORS
+// it, and reaches AxonaManager through <relay>/vendor/axona-protocol/src/...
+// An ES module is one instance per URL, so the class wrapped here is the
+// class the relay uses only if this preload imports that SAME file. It tries
+// the vendored path under the working directory first, then the package.
+//
+// IT NEVER STOPS A RELAY FROM STARTING, AND NEVER FAILS IN SILENCE. Whatever
+// happens is written to TWO_ROOTS_FAULT_STATUS (JSON: installed, module, why)
+// and to stderr. A controller reads that file before it scores anything: a
+// switch that did not attach measures nothing.
 if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD === '1') {
-  const { createRequire } = await import('node:module');
+  const { writeFileSync, existsSync } = await import('node:fs');
   const { pathToFileURL } = await import('node:url');
-  const req = createRequire(pathToFileURL(process.cwd() + '/').href);
-  const mod = await import(pathToFileURL(req.resolve('@axona/protocol/src/pubsub/AxonaManager.js')).href);
-  const sw = createFaultSwitch();
-  sw.install(mod.AxonaManager); sw.start();
-  globalThis.__twoRootsFaultSwitch = sw;
-  console.error('[two-roots fault-switch] installed; control ' + process.env.TWO_ROOTS_FAULT_CONTROL);
+  const { join } = await import('node:path');
+  const status = (o) => { const row = { at: Date.now(), pid: process.pid, ...o }; if (process.env.TWO_ROOTS_FAULT_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_FAULT_STATUS, JSON.stringify(row)); } catch { /* evidence only */ } } console.error('[two-roots fault-switch] ' + JSON.stringify(row)); };
+  try {
+    const candidates = [join(process.cwd(), 'vendor/axona-protocol/src/pubsub/AxonaManager.js'), join(process.cwd(), 'node_modules/@axona/protocol/src/pubsub/AxonaManager.js')];
+    const file = candidates.find((f) => existsSync(f));
+    if (!file) status({ installed: false, why: 'no AxonaManager module under the working directory', tried: candidates.map((f) => f.replace(process.cwd(), '.')) });
+    else {
+      const url = pathToFileURL(file).href;
+      const mod = await import(url);
+      if (typeof mod.AxonaManager?.prototype?._route !== 'function' || typeof mod.AxonaManager.prototype._send !== 'function') status({ installed: false, why: 'AxonaManager has no _route or _send to wrap', module: file.replace(process.cwd(), '.') });
+      else {
+        const sw = createFaultSwitch();
+        sw.install(mod.AxonaManager); sw.start();
+        globalThis.__twoRootsFaultSwitch = sw;
+        status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_FAULT_CONTROL });
+      }
+    }
+  } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }
 }
