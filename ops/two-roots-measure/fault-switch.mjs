@@ -3,9 +3,13 @@
 // between named relays (Two-Roots testnet measurement plan v0.3, option a;
 // David 2026-12-23: build and validate locally).
 //
-// WHAT IT IS. A wrapper round AxonaManager.prototype._route and ._send. Every
-// frame of a hand-over leaves a relay through one of the two. For a frame
-// whose TARGET is a named peer and whose TYPE is listed, the switch may DROP
+// WHAT IT IS. A wrapper round AxonaManager.prototype._route, and that one
+// function only: the kernel's _send picks a target and hands its frame to
+// _route, so every frame of a hand-over leaves a relay through _route once.
+// Only frames that carry a round id are touched: an ordinary pull-up or
+// subscribe of the same type is not. With `topics` set, only those topics.
+// For a hand-over frame whose TARGET is a named peer and whose TYPE is
+// listed, the switch makes ONE decision per emission: it may DROP
 // it, DELAY it (queued per target, order kept), or do neither. It shapes
 // FRAMES. It is not packet loss: nothing below it retransmits a dropped frame.
 //
@@ -13,7 +17,11 @@
 // nothing at all unless TWO_ROOTS_FAULT_CONTROL names a readable control file
 // whose `enabled` is true.
 //
-// CONTROL FILE (JSON, re-read when its mtime changes, checked every 250 ms):
+// CONTROL FILE (JSON, re-read when its mtime changes: on every frame, at the
+// moment a delayed frame is due, and every 250 ms). Optional "topics": a list of
+// topic id prefixes (12 hex, as the relay logs them) that limits the switch to them.
+// LOG ROWS: pass, drop, delay (queued), release (sent, with the actual wait),
+// discard (queued, then the control went away).
 //   { "enabled": true, "seed": 1,
 //     "peers": ["<66-hex node id>", ...],        // frames TO these are eligible
 //     "types": ["pubsub:pullup", ...] | null,    // null = every hand-over type
@@ -37,7 +45,7 @@ const hexOf = (big) => (typeof big === 'bigint' ? big.toString(16).padStart(66, 
 function mulberry32(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
 export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CONTROL || null, logPath = process.env.TWO_ROOTS_FAULT_LOG || null, now = () => Date.now(), pollMs = 250 } = {}) {
-  const st = { ctl: null, mtime: -1, rand: null, seed: null, n: 0, queues: new Map(), gen: 0, counts: { pass: 0, drop: 0, delay: 0, discard: 0 }, rows: [], timer: null, installed: [] };
+  const st = { ctl: null, mtime: -1, rand: null, seed: null, n: 0, queues: new Map(), gen: 0, counts: { pass: 0, drop: 0, delay: 0, discard: 0, release: 0 }, rows: [], timer: null, installed: [] };
   const log = (row) => {
     st.counts[row.action]++; row.n = ++st.n; st.rows.push(row);
     if (st.rows.length > 5000) st.rows.shift();
@@ -46,7 +54,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   const disable = (why) => {
     if (st.ctl) st.gen++;                                    // every queued delayed frame belongs to a dead generation
     st.ctl = null; st.mtime = -1;
-    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, to: f.to, corr: f.corr, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
+    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, to: f.to, corr: f.corr, topic: f.topic, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
     st.queues.clear();
   };
   const refresh = () => {
@@ -57,36 +65,48 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     st.mtime = m;
     if (!c || c.enabled !== true) { disable('disabled'); return; }
     if (!st.ctl) st.gen++;
-    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
   };
-  /** Decide and act for one outgoing frame. `send` performs the real send and returns its promise. */
+  /** Decide and act for ONE emission. `send` performs the real send and returns its promise. */
   const handle = (targetHex, type, payload, send) => {
     refresh();
     const c = st.ctl;
     if (!c || !c.peers.has(targetHex) || !c.types.has(type)) return send();
-    // A subscribe is a hand-over frame only when it carries the round's completion.
-    if (type === 'pubsub:sub' && !(payload && payload.merge)) return send();
+    // ONLY HAND-OVER FRAMES. Every frame of a round carries the round's id: `corr`,
+    // or `merge.corr` on the completion subscribe. An ordinary pull-up, replay or
+    // subscribe of the same type carries none and is never touched or counted.
+    const corr = payload?.corr ?? payload?.merge?.corr ?? null;
+    if (typeof corr !== 'string' || !corr) return send();
+    // SCOPE: when the control names topics, only those topics' rounds.
+    if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
-    const base = { at: t, type, to: targetHex.slice(0, 10), corr: String(payload?.corr ?? payload?.merge?.corr ?? '').slice(0, 8) };
+    const base = { at: t, type, to: targetHex.slice(0, 10), corr: corr.slice(0, 8), topic: lc(payload?.topicId ?? '').slice(0, 12) };
     if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
-    if (c.delayMs > 0) {
-      // QUEUED delay, order kept: a frame is sent no earlier than its own
-      // arrival + delayMs and never before the frame queued ahead of it.
-      const q = st.queues.get(targetHex) || { tail: Promise.resolve(), pending: new Set() };
+    const q0 = st.queues.get(targetHex);
+    if (c.delayMs > 0 || (q0 && q0.pending.size > 0)) {
+      // QUEUED, order kept: a frame is sent no earlier than its own arrival +
+      // delayMs and never before the frame queued ahead of it. A frame that
+      // arrives with NO delay while others still wait joins the queue behind
+      // them, so lowering the delay mid-run cannot reorder a round.
+      const q = q0 || { tail: Promise.resolve(), pending: new Set() };
       st.queues.set(targetHex, q);
       const gen = st.gen, due = t + c.delayMs;
       let resolve; const out = new Promise((res) => { resolve = res; });
-      const f = { type, to: base.to, corr: base.corr, resolve, done: false };
+      const f = { type, to: base.to, corr: base.corr, topic: base.topic, resolve, done: false };
       q.pending.add(f);
-      log({ ...base, action: 'delay', why: 'delay', delayMs: c.delayMs });
-      q.tail = q.tail.then(() => new Promise((res) => setTimeout(res, Math.max(0, due - now())))).then(() => {
+      log({ ...base, action: 'delay', why: c.delayMs > 0 ? 'delay' : 'behind-queue', delayMs: c.delayMs });
+      q.tail = q.tail.then(() => new Promise((res) => { const h = setTimeout(res, Math.max(0, due - now())); h.unref?.(); })).then(() => {
+        // The control is READ AGAIN at the moment of sending, not on the poll: a
+        // frame whose control file was removed a few milliseconds ago is discarded.
+        if (!f.done) refresh();
         q.pending.delete(f);
-        if (f.done || gen !== st.gen) return;                 // discarded by a disable
+        if (f.done || gen !== st.gen) return;                 // discarded by a disable (which logged it)
         f.done = true;
+        log({ at: now(), action: 'release', why: 'due', type, to: base.to, corr: base.corr, topic: base.topic, delayMs: now() - t });   // the ACTUAL wait
         return Promise.resolve().then(send).then(resolve, (e) => resolve({ consumed: false, error: String(e?.message || e) }));
       });
       return out;
@@ -98,15 +118,14 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   const install = (ManagerClass) => {
     const P = ManagerClass.prototype;
     if (P.__twoRootsFaultSwitch) return () => {};
-    const route = P._route, sendFn = P._send;
+    // ONLY _route IS WRAPPED. The kernel's _send picks its target (the first
+    // waypoint, or the topic id) and hands the frame to _route; wrapping both
+    // decided one emission twice, and under a delay the outer copy waited in
+    // the queue behind itself and the frame never left (Aster 5adcfa25).
+    const route = P._route;
     P._route = function (targetBig, type, payload) { return handle(hexOf(targetBig), type, payload, () => route.call(this, targetBig, type, payload)); };
-    P._send = function (type, payload) {
-      const via = Array.isArray(payload?.via) && payload.via.length ? lc(payload.via[0]) : null;
-      if (!via) return sendFn.call(this, type, payload);
-      return handle(via, type, payload, () => sendFn.call(this, type, payload));
-    };
     P.__twoRootsFaultSwitch = true;
-    const un = () => { P._route = route; P._send = sendFn; delete P.__twoRootsFaultSwitch; };
+    const un = () => { P._route = route; delete P.__twoRootsFaultSwitch; };
     st.installed.push(un);
     return un;
   };
@@ -140,7 +159,7 @@ if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD =
     else {
       const url = pathToFileURL(file).href;
       const mod = await import(url);
-      if (typeof mod.AxonaManager?.prototype?._route !== 'function' || typeof mod.AxonaManager.prototype._send !== 'function') status({ installed: false, why: 'AxonaManager has no _route or _send to wrap', module: file.replace(process.cwd(), '.') });
+      if (typeof mod.AxonaManager?.prototype?._route !== 'function') status({ installed: false, why: 'AxonaManager has no _route or _send to wrap', module: file.replace(process.cwd(), '.') });
       else {
         const sw = createFaultSwitch();
         sw.install(mod.AxonaManager); sw.start();

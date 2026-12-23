@@ -57,16 +57,18 @@ console.log('test-fault-switch: the user-space frame switch, on two real manager
     rows.length >= 3 && rows.every((r) => r.action === 'pass' && r.to === S.bHex.slice(0, 10)) && S.b().isRoot === true && rows.some((r) => r.type === 'pubsub:mergeoffer') && rows.some((r) => r.type === 'pubsub:replayup') && rows.some((r) => r.type === 'pubsub:sub'),
     JSON.stringify({ n: rows.length, types: [...new Set(rows.map((r) => r.type))] }));
 }
-{ // 3. queued delay keeps order
+{ // 3. queued delay keeps order, and the delay is MEASURED
   const S = await scene('fs-delay');
-  setControl({ enabled: true, seed: 1, peers: [S.bHex, S.aHex], types: ['pubsub:replayup', 'pubsub:pullup'], dropPct: 0, delayMs: 60 });
+  setControl({ enabled: true, seed: 1, peers: [S.bHex, S.aHex], types: null, dropPct: 0, delayMs: 60 });   // every hand-over frame, the completion subscribe included, both directions
   const n0 = sw.rows().length, t0 = Date.now();
-  await S.offer(); await S.drain(1500);
-  const rows = sw.rows().slice(n0), ms = Date.now() - t0;
+  await S.offer();
+  while (!(S.b().isRoot === true && S.a().isRoot === false) && Date.now() - t0 < 5000) await S.drain(20);   // ends when the hand-over does, not after a fixed wait
+  const ms = Date.now() - t0; await S.drain(400);   // the last frames queued (the close answer) leave too
+  const rows = sw.rows().slice(n0), decided = rows.filter((r) => r.action === 'delay'), released = rows.filter((r) => r.action === 'release');
   const frames = S.rows(S.Ln, 'merge-frame-applied').map((l) => l.ctx.n);
-  check('3 a QUEUED DELAY of 60 ms on pulls and frames, both directions: every one is delayed and none dropped; the winner applies the frames in order 1, 2, 3, ...; the hand-over completes with every body; and it took at least frames x 60 ms of real time',
-    rows.length >= 4 && rows.every((r) => r.action === 'delay' && r.delayMs === 60) && frames.length >= 3 && frames.every((n2, i) => n2 === i + 1) && S.b().isRoot === true && S.ids.every((id) => S.b().cacheIds.has(id)) && ms >= frames.length * 60,
-    JSON.stringify({ rows: rows.length, frames, ms }));
+  check('3 a QUEUED DELAY of 60 ms on EVERY hand-over frame, both directions, the completion subscribe included: each emission is decided once (delay) and released once, and each release row shows an ACTUAL wait of at least 60 ms; none is dropped; the winner applies the frames in order 1, 2, 3, ...; the hand-over completes with every body, and no sooner than its frames x 60 ms',
+    decided.length >= 5 && released.length === decided.length && released.every((r) => r.delayMs >= 59) && rows.every((r) => r.action === 'delay' || r.action === 'release') && decided.some((r) => r.type === 'pubsub:sub') && frames.length >= 3 && frames.every((n2, k) => n2 === k + 1) && S.b().isRoot === true && S.a().isRoot === false && S.ids.every((id) => S.b().cacheIds.has(id)) && ms >= frames.length * 60,
+    JSON.stringify({ decided: decided.length, released: released.length, minWait: Math.min(...released.map((r) => r.delayMs)), types: [...new Set(decided.map((r) => r.type))], frames, ms }));
 }
 { // 4. erasure: one dropped pull is never re-sent
   const S = await scene('fs-drop');
@@ -132,11 +134,79 @@ console.log('test-fault-switch: the user-space frame switch, on two real manager
   check('7 DISABLE (the control file removed, as rollback does first): a frame queued under a 5 s delay is DISCARDED and counted, never sent late; nothing reaches the other relay; and enabled:false is the same as no file',
     queued === 1 && rows.filter((r) => r.action === 'discard').length === 1 && pulledAfter === 0 && sw.state.ctl === null, JSON.stringify({ queued, actions: rows.map((r) => r.action), pulledAfter }));
 }
+// The EMPTY hand-over: B (epoch 6, nothing stored) is root, A is closer and holds no role.
+async function emptyScene(name) {
+  const S = await splitScene(name, { wOpts: CUT, lOpts: CUT });
+  S.lRole.epoch = 6; S.W.am.saturated = () => false; S.Ln.am.saturated = () => false;
+  S.W.am.axonRoles.delete(S.Lt.topicId);
+  S.aHex = idHex(S.wId).toLowerCase(); S.bHex = idHex(S.lId).toLowerCase();
+  S.a = () => S.W.am.axonRoles.get(S.Lt.topicId); S.b = () => S.Ln.am.axonRoles.get(S.Lt.topicId);
+  S.drain = async (ms = 0) => { const end = Date.now() + ms; do { await S.fab.settle(); if (ms) await wait(10); } while (Date.now() < end); await S.fab.settle(); };
+  await S.fab.settle();
+  return S;
+}
+{ // 9. ONE decision per emission (Aster 5adcfa25)
+  clearControl();
+  const S = await emptyScene('fs-empty-delay');
+  setControl({ enabled: true, seed: 1, peers: [S.aHex, S.bHex], types: null, dropPct: 0, delayMs: 20 });
+  const n0 = sw.rows().length;
+  await S.trigger(); await S.drain(1000);
+  const rows = sw.rows().slice(n0), subs = rows.filter((r) => r.type === 'pubsub:sub');
+  check('9 ONE DECISION PER EMISSION: the kernel\'s _send hands its frame to _route, so only _route is wrapped. An EMPTY hand-over with 20 ms of delay on every hand-over frame in both directions completes: the completion subscribe is decided once, it arrives, A is the one root and B is not',
+    subs.filter((r) => r.action === 'delay').length === 1 && S.a()?.isRoot === true && S.b()?.isRoot === false && !S.b()?.merge?.completing,
+    JSON.stringify({ subs: subs.map((r) => r.action), aRoot: S.a()?.isRoot, aStaging: !!S.a()?.staging, bRoot: S.b()?.isRoot, completing: !!S.b()?.merge?.completing }));
+}
+{ // 10. removal is seen at the moment of sending, without the poll
+  clearControl();
+  const S = await scene('fs-remove', 1);
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 0, delayMs: 30 });
+  const n0 = sw.rows().length, arrived0 = S.rows(S.Ln, 'merge-pull-start').length;
+  S.W.am._mergeCandidate(S.Lt.topicId, S.bHex, 6, 'beacon');         // one offer, queued for 30 ms
+  const queuedAt = Date.now();
+  rmSync(control);                                                   // removed; NO refresh() call and no poll timer is running in this test
+  await S.drain(150);
+  const rows = sw.rows().slice(n0), d = rows.find((r) => r.action === 'discard');
+  check('10 the control file is removed while a frame waits 30 ms, and nothing tells the switch: at the moment the frame is due the switch reads the control AGAIN, finds it gone, and DISCARDS the frame (why control-removed) with the time it did so. Nothing is released and nothing reaches the other relay',
+    rows.filter((r) => r.action === 'delay').length === 1 && !!d && d.why === 'control-removed' && d.at >= queuedAt + 25 && rows.every((r) => r.action !== 'release') && S.rows(S.Ln, 'merge-pull-start').length === arrived0 && sw.state.ctl === null,
+    JSON.stringify({ actions: rows.map((r) => `${r.action}:${r.why}`), afterMs: d ? d.at - queuedAt : null }));
+}
+{ // 11. order survives a change of delay
+  const S = await scene('fs-fifo', 1);
+  const closed = (c) => S.W.am._route(S.lId, 'pubsub:mergeclosed', { topicId: idHex(S.Lt.topicId), corr: c.repeat(32) });
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 0, delayMs: 50 });
+  const n0 = sw.rows().length;
+  closed('1');                                                       // waits 50 ms
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 0, delayMs: 0 });
+  closed('2');                                                       // no delay now, but the first has not left
+  await S.drain(200);
+  const rows = sw.rows().slice(n0).map((r) => `${r.action}:${r.corr[0]}`);
+  check('11 FIFO ACROSS A CHANGE OF DELAY: a frame queued under 50 ms, then the delay set to zero and a second frame sent at once: the second waits BEHIND the first and leaves after it', rows.join(' ') === 'delay:1 delay:2 release:1 release:2' && sw.rows().slice(n0)[1].why === 'behind-queue', rows.join(' '));
+}
+{ // 12. only hand-over frames, only the named topics
+  const S = await scene('fs-scope', 1);
+  const tHex = idHex(S.Lt.topicId).toLowerCase();
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0 });
+  const n0 = sw.rows().length;
+  S.W.am._route(S.lId, 'pubsub:pullup', { topicId: tHex, sinceHw: 0, parentId: S.aHex });        // an ORDINARY pull-up: no round id
+  S.W.am._route(S.lId, 'pubsub:sub', { topicId: tHex, subscriberId: S.aHex });                    // an ordinary subscribe
+  const plain = sw.rows().slice(n0).length;
+  S.W.am._route(S.lId, 'pubsub:pullup', { topicId: tHex, corr: 'a'.repeat(32), parentId: S.aHex }); // a hand-over's pull
+  const merge = sw.rows().slice(n0).length;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, topics: ['ffffffffffff'] });
+  S.W.am._route(S.lId, 'pubsub:mergeclosed', { topicId: tHex, corr: 'b'.repeat(32) });
+  const otherTopic = sw.rows().slice(n0).length;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, topics: [tHex.slice(0, 12)] });
+  S.W.am._route(S.lId, 'pubsub:mergeclosed', { topicId: tHex, corr: 'c'.repeat(32) });
+  const last = sw.rows().slice(-1)[0];
+  check('12 SCOPE: at 100% loss an ordinary pull-up and an ordinary subscribe (no round id) are neither dropped nor counted; a pull-up that carries a round id is; with topics named, a round on another topic is left alone and a round on a named topic is dropped, and its row names the topic',
+    plain === 0 && merge === 1 && otherTopic === 1 && sw.rows().slice(n0).length === 2 && last.action === 'drop' && last.topic === tHex.slice(0, 12), JSON.stringify({ plain, merge, otherTopic, total: sw.rows().slice(n0).length, last }));
+  await S.drain(20);
+}
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();
-  check('8 every row is also in the JSONL log, numbered without a gap, and carries no full node id (10 hex of the target, 8 of the round id): counts by action add up to the rows written',
-    lines.length === c.pass + c.drop + c.delay + c.discard && lines.every((l, i) => l.n === i + 1 && l.to.length === 10 && l.corr.length <= 8 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)), JSON.stringify({ lines: lines.length, c }));
+  check('8 every row is also in the JSONL log, numbered without a gap; every delayed frame ends in exactly one release or one discard; and carries no full node id (10 hex of the target, 8 of the round id): counts by action add up to the rows written',
+    lines.length === c.pass + c.drop + c.delay + c.discard + c.release && lines.filter((l) => l.action === 'delay').length === lines.filter((l) => l.action === 'release' || l.action === 'discard').length && lines.every((l, i) => l.n === i + 1 && l.to.length === 10 && l.corr.length <= 8 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)), JSON.stringify({ lines: lines.length, c }));
 }
 sw.stop();
 rmSync(dir, { recursive: true, force: true });

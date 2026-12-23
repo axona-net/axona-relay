@@ -39,7 +39,8 @@ export async function runPublisher(peer, desc, { author, witness, run, count, in
     if (m && m.run === run && m.prime === true) { primed = true; return; }
     const key = keyOf(env); if (!key) return;
     const r = rows.get(key); if (!r) return;
-    r.echoes++; if (r.confirmedAt === null) { r.confirmedAt = now(); r.msgId = idOf(env); }
+    r.echoes++; const id = idOf(env); if (id) r.msgIds.add(id);
+    if (r.confirmedAt === null) { r.confirmedAt = now(); r.msgId = id; }
   };
   let sub = await witness.sub(desc, onEnv, {});   // no `since`: the live tail, future messages only
   // THE WITNESS MUST BE ATTACHED BEFORE ANYTHING IS SCORED. A subscribe sent
@@ -63,7 +64,7 @@ export async function runPublisher(peer, desc, { author, witness, run, count, in
     // A run that must keep its topic EMPTY (the empty hand-over) writes nothing until it is told it may.
     while (!shouldWrite(k)) { withheld++; await sleep(Math.min(intervalMs, 250)); }
     const key = `${run}:${k}`;
-    const row = { key, k, sendAt: now(), sentAt: null, sendError: null, confirmedAt: null, msgId: null, echoes: 0 };
+    const row = { key, k, sendAt: now(), sentAt: null, sendError: null, confirmedAt: null, msgId: null, msgIds: new Set(), echoes: 0 };
     rows.set(key, row);
     try { const res = await peer.pub(desc, { run, k, ...(pad ? { pad: 'x'.repeat(pad) } : {}) }, { signWith: author }); if (res && res.ok === false) row.sendError = 'pub returned ok:false'; else row.sentAt = now(); }
     catch (e) { row.sendError = String(e?.code || e?.message || e).slice(0, 120); }
@@ -77,52 +78,74 @@ export async function runPublisher(peer, desc, { author, witness, run, count, in
 
 /** A FRESH reader: subscribe from the start of the topic and count every delivery per message. */
 export async function runReader(peer, desc, { run = null, since = 'all', settleMs = 2000, quietMs = 500, sleep = sleepReal, now = () => Date.now() } = {}) {
-  const seen = new Map(); const ids = new Map(); let last = now();
+  const seen = new Map(); const ids = new Map(); const idsAll = new Map(); let last = now();
   const sub = await peer.sub(desc, (env) => {
     const key = keyOf(env); if (!key || (run && !key.startsWith(run + ':'))) return;
     seen.set(key, (seen.get(key) || 0) + 1); last = now();
-    const id = idOf(env); if (id) ids.set(key, id);
+    const id = idOf(env); if (id) { if (!ids.has(key)) ids.set(key, id); if (!idsAll.has(key)) idsAll.set(key, new Set()); idsAll.get(key).add(id); }
   }, since === 'live' ? {} : { since });   // 'live' = the live tail (the kernel's default); 'all' = from the start of the topic
   const end = now() + settleMs;
   while (now() < end || now() - last < quietMs) { await sleep(50); if (now() > end + 10 * settleMs) break; }
   await endSub(sub);
-  return { counts: seen, ids };
+  return { counts: seen, ids, idsAll };
 }
 
 /**
- * One outcome per message, and the counts. `storedIds` (a Set of message ids the
- * controller read from the root) is optional: without it `stored` is null, which
- * means NOT READ, never "not stored".
+ * One outcome per message, with the EVIDENCE kept: the message id the witness
+ * saw and the id (or ids) the fresh reader saw. Ids are COMPARED, never assumed
+ * equal because the run and index match.
+ *
+ * `storedIds` is what the controller read at the root: a Set of message ids, or
+ * null for NOT READ. The three states are kept apart:
+ *   storage 'not-read'      nothing was read; `stored` is null on every row
+ *   storage 'consistent'    every delivered message's id is in the set
+ *   storage 'contradicted'  a delivered message is absent from the set (an
+ *                           empty set contradicts every delivered message)
+ * `clean` means: every message ok, no stray, no missing or differing id, and
+ * storage not contradicted. `full` means clean AND storage read and consistent.
+ * A run whose storage was not read is never `full`.
  */
 export function reconcile(pub, reader, storedIds = null) {
   const out = [];
   for (const r of pub.rows) {
     const fresh = reader.counts.get(r.key) || 0;
-    const id = r.msgId ?? reader.ids.get(r.key) ?? null;
-    const stored = storedIds ? (id ? storedIds.has(id) : null) : null;
+    const witnessIds = [...(r.msgIds ?? (r.msgId ? [r.msgId] : []))];
+    const freshIds = [...(reader.idsAll?.get(r.key) ?? (reader.ids?.get(r.key) ? [reader.ids.get(r.key)] : []))];
+    const witnessId = witnessIds[0] ?? null, freshId = freshIds[0] ?? null;
     let outcome;
     if (r.sentAt === null) outcome = fresh > 0 ? 'send-failed-yet-read' : 'send-failed';
     else if (fresh > 1) outcome = 'duplicated';
     else if (r.confirmedAt === null) outcome = fresh === 1 ? 'sent-unconfirmed-read-once' : 'sent-unconfirmed-unread';
-    else outcome = fresh === 1 ? 'ok' : 'confirmed-but-unread';
-    out.push({ key: r.key, k: r.k, sent: r.sentAt !== null, confirmed: r.confirmedAt !== null, confirmMs: r.confirmedAt !== null && r.sentAt !== null ? r.confirmedAt - r.sentAt : null, stored, freshReads: fresh, outcome, sendError: r.sendError });
+    else if (fresh !== 1) outcome = 'confirmed-but-unread';
+    else if (witnessIds.length > 1 || freshIds.length > 1) outcome = 'id-ambiguous';          // one run:k under two message ids
+    else if (!witnessId || !freshId) outcome = 'id-missing';                                  // delivered, but an id was not seen: not evidence
+    else if (witnessId !== freshId) outcome = 'id-mismatch';                                  // the witness and the fresh reader saw different messages
+    else outcome = 'ok';
+    const ids = new Set([...witnessIds, ...freshIds]);
+    const stored = storedIds === null ? null : (ids.size === 0 ? null : [...ids].every((id) => storedIds.has(id)));
+    out.push({ key: r.key, k: r.k, sent: r.sentAt !== null, confirmed: r.confirmedAt !== null, confirmMs: r.confirmedAt !== null && r.sentAt !== null ? r.confirmedAt - r.sentAt : null,
+      witnessId, freshId, witnessIds, freshIds, stored, freshReads: fresh, outcome, sendError: r.sendError });
   }
   const counts = {}; for (const o of out) counts[o.outcome] = (counts[o.outcome] || 0) + 1;
   const strays = [...reader.counts.keys()].filter((k) => !pub.rows.some((r) => r.key === k)).length;
-  return { messages: out, counts, total: out.length, strays, clean: out.every((o) => o.outcome === 'ok') && strays === 0 };
+  const delivered = out.filter((o) => o.freshReads > 0 || o.confirmed);
+  const storage = storedIds === null ? 'not-read' : (delivered.every((o) => o.stored === true) ? 'consistent' : 'contradicted');
+  const clean = out.every((o) => o.outcome === 'ok') && strays === 0 && storage !== 'contradicted';
+  return { messages: out, counts, total: out.length, strays, storage, clean, full: clean && storage === 'consistent' };
 }
 
-/** The service check the rollback runs before it disarms: publish, read back live, and replay from the start, through a given pair of peers. */
+/** The service check the rollback runs before it disarms: publish, read back live, and replay from the start, through a given pair of peers. Message ids are compared between the live read and the replay. */
 export async function serviceCheck(writer, reader, desc, { author, run, n = 3, intervalMs = 200, settleMs = 1500, primeWaitMs = 15000, sleep = sleepReal, now = () => Date.now() } = {}) {
   // LIVE: the reader is the publisher's witness, shown attached by a priming message first.
   let pub;
   try { pub = await runPublisher(writer, desc, { author, witness: reader, run, count: n, intervalMs, sleep, now, confirmWaitMs: settleMs, primeWaitMs }); }
-  catch (e) { return { ok: false, published: 0, readLive: 0, replayed: 0, n, why: String(e?.message || e).slice(0, 160) }; }
+  catch (e) { return { ok: false, published: 0, readLive: 0, replayed: 0, idsMatch: 0, n, why: String(e?.message || e).slice(0, 160) }; }
   // REPLAY: the same reader, from the start of the topic.
   const replay = await runReader(reader, desc, { run, since: 'all', settleMs, sleep, now });
   const published = pub.rows.filter((r) => r.sentAt !== null).length;
   const readLive = pub.rows.filter((r) => r.confirmedAt !== null && r.echoes === 1).length;
   const replayed = pub.rows.filter((r) => (replay.counts.get(r.key) || 0) === 1).length;
-  const ok = published === n && readLive === n && replayed === n;
-  return { ok, published, readLive, replayed, n, why: ok ? null : 'counts differ' };
+  const idsMatch = pub.rows.filter((r) => { const a = [...r.msgIds], b = [...(replay.idsAll.get(r.key) ?? [])]; return a.length === 1 && b.length === 1 && a[0] === b[0]; }).length;
+  const ok = published === n && readLive === n && replayed === n && idsMatch === n;
+  return { ok, published, readLive, replayed, idsMatch, n, ids: pub.rows.map((r) => ({ k: r.k, live: [...r.msgIds], replay: [...(replay.idsAll.get(r.key) ?? [])] })), why: ok ? null : (idsMatch !== n && published === n && readLive === n && replayed === n ? 'message ids differ between the live read and the replay' : 'counts differ') };
 }

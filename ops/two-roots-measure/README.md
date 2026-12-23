@@ -27,3 +27,34 @@ switch wrapped (`sameClass: true`). The preload writes whether it attached to
 in a directory with no kernel it reports `installed: false` and the process runs.
 
 Still not shown: a running relay under the switch. That needs a relay process.
+
+## Review round 2 (Orion 4f8d642b, Aster 5adcfa25), 2026-12-23
+
+Each defect was reproduced or read in source before it was changed, and each has a
+test that fails on the old code.
+
+- **Switch.** It wrapped `_route` and `_send`; the kernel's `_send` calls `_route`,
+  so one emission was decided twice, and under a delay the outer copy waited behind
+  itself and the frame never left. Now `_route` only. Only frames carrying a round id
+  are touched, and `topics` in the control file limits it further. The control is
+  read again at the moment a delayed frame is due. A frame that arrives with no delay
+  while others wait joins the queue behind them. A `release` row records the actual
+  wait. `test-fault-switch.mjs`: 12 checks.
+- **Rollback.** A record is six unique relays with at least one health url and one
+  service command, or it is refused. Each snapshot takes a run id; results and the
+  watchdog carry it; disarm refuses another run's result. Nothing is signalled on a
+  pid alone: a relay must run `src/index.js` from a recorded or declared directory, a
+  probe must carry the run id on its command line, the watchdog is checked the same
+  way. A process is seen gone before its replacement starts. A relay of a build under
+  test left running fails the restore. The restorer's own relay settings and
+  `TWO_ROOTS_*` variables are stripped before a relay is started. `test-rollback.mjs`:
+  10 checks.
+- **Probes.** The reconciliation compares the witness's message id with the fresh
+  reader's and keeps both in each row; a missing, differing or doubled id is its own
+  outcome and the run is not clean. Storage is `not-read`, `consistent` or
+  `contradicted`; only a clean run with consistent storage is `full`. The service
+  check compares live and replayed ids. `test-probe.mjs`: 8 checks.
+
+Usage of the snapshot changed:
+`rollback.mjs snapshot <state> --test-cwd <dir> --url <health> --cmd <check> name=pidfile` (six of the last).
+Probes must be started with the run id (from `snapshot.json`) as an argument.

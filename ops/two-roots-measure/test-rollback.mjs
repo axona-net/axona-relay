@@ -17,7 +17,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const pidOf = (f) => parseInt(readFileSync(f, 'utf8'), 10);
 const run = (args, env = {}) => { try { return { code: 0, out: execFileSync(process.execPath, [RB, ...args], { encoding: 'utf8', env: { ...process.env, TWO_ROOTS_SETTLE_MS: '300', ...env } }) }; } catch (e) { return { code: e.status ?? 1, out: String(e.stdout || '') + String(e.stderr || '') }; } };
-const runAsync = (args) => new Promise((res) => { const c = spawn(process.execPath, [RB, ...args], { env: { ...process.env, TWO_ROOTS_SETTLE_MS: '300' } }); let out = ''; c.stdout.on('data', (d) => { out += d; }); c.on('close', (code) => res({ code, out })); });
+const runAsync = (args, env = {}) => new Promise((res) => { const c = spawn(process.execPath, [RB, ...args], { env: { ...process.env, TWO_ROOTS_SETTLE_MS: '300', ...env } }); let out = ''; c.stdout.on('data', (d) => { out += d; }); c.on('close', (code) => res({ code, out })); });
 
 const root = mkdtempSync(join(tmpdir(), 'two-roots-rb-'));
 const orig = join(root, 'build-original'), test = join(root, 'build-under-test'), run1 = join(root, 'run'), state = join(root, 'state');
@@ -45,15 +45,33 @@ console.log('test-rollback: snapshot, watchdog, restore, in a sandbox of dummy p
 for (const n of NAMES) track(startDummy(n, orig, { CUTOVER: '1', RELAY_TUI: '0', BRIDGE_URL: 'wss://sandbox.invalid', TWO_ROOTS_SANDBOX_GROUP: n.slice(6, 8), FAKE_SESSION_TOKEN: 'do-not-store-me' }));
 await sleep(300);
 const originalPids = NAMES.map((n) => pidOf(pf(n)));
-writeFileSync(join(state, 'snapshot.json'), JSON.stringify({ control: join(state, 'control.json'), probes: join(state, 'probes'), verify: { urls: [url], commands: [`test -f "${join(state, 'snapshot.json')}"`] } }));
-const s = run(['snapshot', state, ...NAMES.map((n) => `${n}=${pf(n)}`)]);
+const SNAP = ['snapshot', state, '--test-cwd', test, '--url', url, '--cmd', `test -f "${join(state, 'snapshot.json')}"`, ...NAMES.map((n) => `${n}=${pf(n)}`)];
+{ // 0 what is NOT a record
+  const empty = join(root, 'empty-state'); mkdirSync(empty);
+  const none = run(['snapshot', empty]);
+  const five = run(['snapshot', empty, '--url', url, '--cmd', 'true', ...NAMES.slice(0, 5).map((n) => `${n}=${pf(n)}`)]);
+  const twice = run(['snapshot', empty, '--url', url, '--cmd', 'true', ...NAMES.slice(0, 5).map((n) => `${n}=${pf(n)}`), `again=${pf(NAMES[0])}`]);
+  const noCheck = run(['snapshot', empty, ...NAMES.map((n) => `${n}=${pf(n)}`)]);
+  const wrote = existsSync(join(empty, 'snapshot.json'));
+  // a record written by hand with no relays and no checks: the old script VERIFIED this
+  writeFileSync(join(empty, 'snapshot.json'), JSON.stringify({ runId: 'a'.repeat(24), at: Date.now(), relays: [], control: join(empty, 'control.json'), probes: join(empty, 'probes'), verify: { urls: [], commands: [] } }));
+  writeFileSync(join(empty, 'control.json'), '{"enabled":true}');
+  const r = await runAsync(['restore', empty, '--by', 'controller']);
+  const res = JSON.parse(readFileSync(join(empty, 'result.json'), 'utf8'));
+  const a = run(['arm', empty, '600']); const d = run(['disarm', empty]);
+  check('0 WHAT IS NOT A RECORD: a snapshot of zero relays, of five, of six names over five processes, or with no health url and service command is REFUSED and writes nothing. A record with no relays and no checks does not verify: the restore removes the control file, then FAILS and says nothing was verified; arm and disarm both refuse on it',
+    none.code === 1 && five.code === 1 && twice.code === 1 && noCheck.code === 1 && wrote === false && r.code === 1 && res.ok === false && res.steps[0] === 'control file removed' && res.steps.some((x) => x.includes('not usable')) && !existsSync(join(empty, 'control.json')) && a.code === 1 && d.code === 1 && !existsSync(join(empty, 'watchdog.json')),
+    JSON.stringify({ none: none.code, five: five.code, twice: twice.code, noCheck: noCheck.code, wrote, r: r.code, steps: res.steps, a: a.code, d: d.code }));
+}
+const s = run(SNAP);
 const snap = JSON.parse(readFileSync(join(state, 'snapshot.json'), 'utf8'));
 check('1 SNAPSHOT records six relays: directory, command, git commit and the allowlisted settings. A variable outside the allowlist (a token) is in no part of the file',
-  s.code === 0 && snap.relays.length === 6 && snap.relays.every((r) => r.cwd.endsWith('build-original') && r.command === 'node src/index.js' && /^[0-9a-f]{40}$/.test(r.commit) && r.env.CUTOVER === '1' && r.env.RELAY_TUI === '0') && !readFileSync(join(state, 'snapshot.json'), 'utf8').includes('do-not-store-me') && !readFileSync(join(state, 'snapshot.json'), 'utf8').includes('TOKEN'),
+  s.code === 0 && /^[0-9a-f]{24}$/.test(snap.runId) && snap.relays.length === 6 && snap.relays.every((r) => r.cwd.endsWith('build-original') && r.command === 'node src/index.js' && /^[0-9a-f]{40}$/.test(r.commit) && r.env.CUTOVER === '1' && r.env.RELAY_TUI === '0') && !readFileSync(join(state, 'snapshot.json'), 'utf8').includes('do-not-store-me') && !readFileSync(join(state, 'snapshot.json'), 'utf8').includes('TOKEN'),
   s.out.slice(0, 200));
 
 // The "run": relays swapped to the build under test, the fault switch on, a probe running.
-const swap = async () => { for (const n of NAMES) { const old = pidOf(pf(n)); try { process.kill(old, 'SIGKILL'); } catch { /* */ } track(startDummy(n, test, { CUTOVER: '1', RELAY_TUI: '0', BRIDGE_URL: 'wss://sandbox.invalid', TWO_ROOTS_SANDBOX_GROUP: n.slice(6, 8), TWO_ROOTS_SANDBOX_FAULT: '1' })); } writeFileSync(join(state, 'control.json'), '{"enabled":true}'); const p = spawn('node', ['-e', 'setInterval(()=>{},1000)'], { detached: true, stdio: 'ignore' }); p.unref(); track(p.pid); writeFileSync(join(state, 'probes', 'publisher.pid'), String(p.pid)); await sleep(300); return p.pid; };
+const swap = async () => { for (const n of NAMES) { const old = pidOf(pf(n)); try { process.kill(old, 'SIGKILL'); } catch { /* */ } track(startDummy(n, test, { CUTOVER: '1', RELAY_TUI: '0', BRIDGE_URL: 'wss://sandbox.invalid', TWO_ROOTS_SANDBOX_GROUP: n.slice(6, 8), TWO_ROOTS_SANDBOX_FAULT: '1' })); } writeFileSync(join(state, 'control.json'), '{"enabled":true}'); const p = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'probe', currentRun()], { detached: true, stdio: 'ignore' }); p.unref(); track(p.pid); writeFileSync(join(state, 'probes', 'publisher.pid'), String(p.pid)); await sleep(300); return p.pid; };
+const currentRun = () => JSON.parse(readFileSync(join(state, 'snapshot.json'), 'utf8')).runId;
 const asRecorded = () => NAMES.every((n, i) => { const pid = pidOf(pf(n)); return alive(pid) && cwdOf(pid) === snap.relays[i].cwd; });
 const count = (dirSuffix) => NAMES.filter((n) => { const pid = pidOf(pf(n)); return alive(pid) && cwdOf(pid).endsWith(dirSuffix); }).length;
 
@@ -76,14 +94,15 @@ const count = (dirSuffix) => NAMES.filter((n) => { const pid = pidOf(pf(n)); ret
 { // 4 controller death: the watchdog does it
   await swap();
   rmSync(join(state, 'result.json'), { force: true });
-  run(['arm', state, '2']);
+  const armed = run(['arm', state, '2']);
   const wd = pidOf(join(state, 'watchdog.pid'));
+  const again = run(['arm', state, '2']);                           // a second watchdog for the same run is refused
   // the controller "dies" here: nothing else calls restore
   for (let i = 0; i < 60 && !existsSync(join(state, 'result.json')); i++) await sleep(200);
   await sleep(200);
   const res = existsSync(join(state, 'result.json')) ? JSON.parse(readFileSync(join(state, 'result.json'), 'utf8')) : null;
   check('4 CONTROLLER DEATH: the watchdog, armed for 2 s and left alone, restores all six relays on its own, verifies, and writes what it did (by watchdog)',
-    alive(wd) === false && res?.ok === true && res.by === 'watchdog' && asRecorded() && count('build-under-test') === 0 && !existsSync(join(state, 'control.json')), JSON.stringify(res)?.slice(0, 300));
+    armed.code === 0 && again.code === 1 && alive(wd) === false && res?.ok === true && res.by === 'watchdog' && res.runId === snap.runId && asRecorded() && count('build-under-test') === 0 && !existsSync(join(state, 'control.json')), JSON.stringify(res)?.slice(0, 300));
 }
 { // 5 two cleanups at once
   await swap();
@@ -110,6 +129,50 @@ const count = (dirSuffix) => NAMES.filter((n) => { const pid = pidOf(pf(n)); ret
   check('6 A FAILED VERIFICATION IS A FAILURE: with the health check answering 500 the restore exits 1 and result.json says ok false, though the six relays are back; disarm REFUSES and the watchdog stays armed. With the health check good again the restore verifies and disarm stops the watchdog',
     r.code === 1 && res.ok === false && res.steps.some((x) => x.includes('NOT 200')) && d.code === 1 && armedStill === true && r2.code === 0 && d2.code === 0 && alive(wd) === false && !existsSync(join(state, 'watchdog.pid')),
     JSON.stringify({ r: r.code, ok: res.ok, d: d.out.slice(0, 80), armedStill, r2: r2.code, d2: d2.code }));
+}
+{ // 7 the environment of whoever runs the restore does not reach the relays
+  await swap();
+  const r = await runAsync(['restore', state, '--by', 'controller'], { CUTOVER: '0', RELAY_TUI: '1', MERGE_IDLE_MS: '5', TWO_ROOTS_FAULT_PRELOAD: '1', TWO_ROOTS_FAULT_CONTROL: join(state, 'control.json') });
+  const envs = NAMES.map((n) => execFileSync('ps', ['eww', '-o', 'command=', '-p', String(pidOf(pf(n)))], { encoding: 'utf8' }));
+  check('7 THE RESTORER\'S OWN ENVIRONMENT DOES NOT LEAK (Orion 4f8d642b): run with CUTOVER=0, another setting the originals never had, and the fault-switch preload variables set, the restore starts six relays that carry the RECORDED settings only: CUTOVER=1, no MERGE_IDLE_MS, no TWO_ROOTS_FAULT variable. It verifies',
+    r.code === 0 && asRecorded() && envs.every((e) => e.includes(' CUTOVER=1') && !e.includes('CUTOVER=0') && !e.includes('MERGE_IDLE_MS') && !e.includes('TWO_ROOTS_FAULT') && e.includes(' RELAY_TUI=0')), r.out.slice(0, 300));
+}
+{ // 8 a number in a pid file is not an identity
+  await swap();
+  const bystander = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'not-a-relay'], { detached: true, stdio: 'ignore' }); bystander.unref(); track(bystander.pid);
+  const bystander2 = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'not-a-probe'], { detached: true, stdio: 'ignore' }); bystander2.unref(); track(bystander2.pid);
+  const lost = pidOf(pf(NAMES[0]));                                  // the relay under test whose pid file is about to be overwritten
+  writeFileSync(pf(NAMES[0]), String(bystander.pid));                // the pid file now names a process that is not a relay
+  writeFileSync(join(state, 'probes', 'reader.pid'), String(bystander2.pid));
+  const r = await runAsync(['restore', state, '--by', 'controller']);
+  const res = JSON.parse(readFileSync(join(state, 'result.json'), 'utf8'));
+  const spared = alive(bystander.pid) && alive(bystander2.pid);
+  const strayAlive = alive(lost);
+  try { process.kill(lost, 'SIGKILL'); } catch { /* */ }
+  await sleep(200);
+  const r2 = await runAsync(['restore', state, '--by', 'controller']);
+  check('8 A NUMBER IN A PID FILE IS NOT AN IDENTITY: a relay pid file and a probe pid file each name a process that is not of this run. Neither is signalled (both still alive), and the restore says so. The relay under test that the pid file no longer names is NOT stopped on a guess, and because it is still running the restore FAILS. With that process gone the next restore verifies',
+    spared && res.ok === false && r.code === 1 && res.steps.filter((x) => x.includes('NOT signalled')).length === 2 && strayAlive && res.steps.some((x) => x.includes('still running')) && r2.code === 0 && asRecorded(),
+    JSON.stringify({ spared, ok: res.ok, strayAlive, steps: res.steps, r2: r2.code }));
+  for (const b of [bystander.pid, bystander2.pid]) { try { process.kill(b, 'SIGKILL'); } catch { /* */ } }
+}
+{ // 9 a result belongs to one record
+  const before = JSON.parse(readFileSync(join(state, 'result.json'), 'utf8'));           // a VERIFIED result of the first record
+  const s2 = run(SNAP);                                              // a new record in the same directory
+  const snap2 = JSON.parse(readFileSync(join(state, 'snapshot.json'), 'utf8'));
+  const moved = !existsSync(join(state, 'result.json'));
+  const a = run(['arm', state, '600']);
+  const wd = pidOf(join(state, 'watchdog.pid'));
+  const d1 = run(['disarm', state]);                                 // nothing restored under this record yet
+  writeFileSync(join(state, 'result.json'), JSON.stringify(before)); // the OLD verified result put back by hand
+  const d2 = run(['disarm', state]);
+  const s3 = run(SNAP);                                              // and a third record while that watchdog is armed
+  const stillArmed = alive(wd);
+  const r = await runAsync(['restore', state, '--by', 'controller']);
+  const d3 = run(['disarm', state]);
+  check('9 A RESULT BELONGS TO ONE RECORD: a new snapshot takes a new run id and moves the earlier result aside; disarm refuses with no result, and refuses the earlier record\'s VERIFIED result put back by hand (another run); a further snapshot is refused while this watchdog is armed. Only a restore under this record lets disarm stop the watchdog, and it is seen to exit',
+    before.ok === true && s2.code === 0 && snap2.runId !== snap.runId && moved && a.code === 0 && d1.code === 1 && d2.code === 1 && d2.out.includes('another run') && s3.code === 1 && stillArmed && r.code === 0 && d3.code === 0 && alive(wd) === false,
+    JSON.stringify({ s2: s2.code, moved, a: a.code, d1: d1.code, d2: d2.out.slice(0, 70), s3: s3.code, stillArmed, r: r.code, d3: d3.code }));
 }
 // clean up everything this test started
 server.close();

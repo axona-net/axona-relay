@@ -49,14 +49,29 @@ const topic = (n) => ({ region: 'useast', owner: null, name: 'two-roots-probe/' 
   const fresh = await makePeer(6);                                   // a reader that did not exist during the run
   const rd = await runReader(fresh.peer, desc, { run: 'r1', since: 'all', settleMs: 1200 });
   const rec = reconcile(pub, rd);
-  check('1 the witness is shown ATTACHED by a priming message before anything is scored. Ten signed messages: each is SENT, CONFIRMED by a live witness on another peer, and read exactly ONCE by a reader that subscribed afterwards from the start of the topic. Stored is null: not read here',
-    pub.witnessAttached === true && pub.primes >= 1 && rec.total === 10 && rec.clean && rec.counts.ok === 10 && rec.messages.every((m) => m.sent && m.confirmed && m.freshReads === 1 && m.stored === null && m.confirmMs >= 0), JSON.stringify(rec.counts) + ' ' + JSON.stringify(rec.messages.slice(0, 2)));
-  // stored, when the controller supplies the root's ids
-  const ids = new Set(pub.rows.slice(0, 9).map((r) => r.msgId ?? rd.ids.get(r.key)).filter(Boolean));
-  const rec2 = reconcile(pub, rd, ids);
-  const known = rec2.messages.filter((m) => m.stored !== null);
-  check('1b with the root\'s message ids supplied, STORED is true for the nine given and false for the one withheld, when the probe saw a message id at all; with none seen it stays null and says so',
-    known.length === 0 ? rec2.messages.every((m) => m.stored === null) : (known.filter((m) => m.stored).length === 9 && known.filter((m) => m.stored === false).length === 1), JSON.stringify({ known: known.length, sample: rec2.messages[0] }));
+  check('1 the witness is shown ATTACHED by a priming message before anything is scored. Ten signed messages: each is SENT, CONFIRMED by a live witness on another peer, and read exactly ONCE by a reader that subscribed afterwards from the start of the topic. The message id the witness saw and the id the fresh reader saw are both kept and are EQUAL. Stored is null and storage says not-read, so the run is clean but NOT a full reconciliation',
+    pub.witnessAttached === true && pub.primes >= 1 && rec.total === 10 && rec.clean && rec.counts.ok === 10 && rec.messages.every((m) => m.sent && m.confirmed && m.freshReads === 1 && m.stored === null && m.confirmMs >= 0 && typeof m.witnessId === 'string' && m.witnessId.length === 64 && m.witnessId === m.freshId) && rec.storage === 'not-read' && rec.full === false, JSON.stringify(rec.counts) + ' ' + JSON.stringify(rec.messages.slice(0, 2)));
+  // storage, when the controller supplies the root's ids
+  const all = new Set(pub.rows.map((r) => r.msgId));
+  const full = reconcile(pub, rd, all);
+  const nine = reconcile(pub, rd, new Set(pub.rows.slice(0, 9).map((r) => r.msgId)));
+  const none = reconcile(pub, rd, new Set());
+  check('1b STORAGE is its own evidence. With all ten ids read at the root: consistent, and only then is the reconciliation FULL. With one id absent: that message is stored false, storage is contradicted, and the run is neither full nor clean. With an EMPTY set read at the root: every message stored false, contradicted, not clean',
+    full.storage === 'consistent' && full.full === true && full.messages.every((m) => m.stored === true)
+    && nine.storage === 'contradicted' && nine.full === false && nine.clean === false && nine.messages.filter((m) => m.stored === false).length === 1
+    && none.storage === 'contradicted' && none.clean === false && none.full === false && none.messages.every((m) => m.stored === false),
+    JSON.stringify({ full: [full.storage, full.full], nine: [nine.storage, nine.clean], none: [none.storage, none.clean] }));
+  // ids are compared, not assumed
+  const clone = () => ({ ...pub, rows: pub.rows.map((r) => ({ ...r, msgIds: new Set(r.msgIds) })) });
+  const wrongId = clone(); wrongId.rows[3].msgId = 'f'.repeat(64); wrongId.rows[3].msgIds = new Set(['f'.repeat(64)]);
+  const noId = clone(); noId.rows[4].msgId = null; noId.rows[4].msgIds = new Set();
+  const twoIds = clone(); twoIds.rows[5].msgIds.add('e'.repeat(64));
+  const noFreshId = { counts: rd.counts, ids: new Map([...rd.ids].filter(([k]) => k !== 'r1:6')), idsAll: new Map([...rd.idsAll].filter(([k]) => k !== 'r1:6')) };
+  const r1 = reconcile(wrongId, rd), r2 = reconcile(noId, rd), r3 = reconcile(twoIds, rd), r4 = reconcile(pub, noFreshId);
+  check('1c IDS ARE COMPARED: the same run and index under a DIFFERENT message id at the witness and the fresh reader is id-mismatch; an id the witness never saw, or the fresh reader never saw, is id-missing; one index under two ids is id-ambiguous. None of the four runs is clean, and each row keeps the ids it saw',
+    r1.messages[3].outcome === 'id-mismatch' && r1.clean === false && r1.messages[3].witnessId === 'f'.repeat(64) && r1.messages[3].freshId === pub.rows[3].msgId
+    && r2.messages[4].outcome === 'id-missing' && r2.clean === false && r3.messages[5].outcome === 'id-ambiguous' && r3.clean === false && r4.messages[6].outcome === 'id-missing' && r4.clean === false,
+    JSON.stringify([r1.messages[3].outcome, r2.messages[4].outcome, r3.messages[5].outcome, r4.messages[6].outcome]));
 }
 { // 2 a send that fails, and a send that is never confirmed, are different outcomes
   const desc = topic('faults');
@@ -96,9 +111,13 @@ const topic = (n) => ({ region: 'useast', owner: null, name: 'two-roots-probe/' 
   const desc = topic('service');
   const good = await serviceCheck(pubPeer.peer, readPeer.peer, desc, { author, run: 's1', n: 3, intervalMs: 50, settleMs: 1000 });
   const deaf = Object.create(readPeer.peer); deaf.sub = async (d, h, o) => readPeer.peer.sub(d, () => {}, o);   // a reader that receives nothing
+  // a replay that returns a DIFFERENT message under the same run and index: three read, three replayed, and still not ok
+  const liar = Object.create(readPeer.peer);
+  liar.sub = async (d, h, o) => readPeer.peer.sub(d, (env) => h(o && o.since === 'all' && env?.message?.k === 1 ? { ...env, msgId: 'd'.repeat(64) } : env), o);
+  const swapped = await serviceCheck(pubPeer.peer, liar, topic('service-ids'), { author, run: 's3', n: 3, intervalMs: 50, settleMs: 1000 });
   const bad = await serviceCheck(pubPeer.peer, deaf, topic('service-bad'), { author, run: 's2', n: 3, intervalMs: 50, settleMs: 600, primeWaitMs: 1200 });
-  check('5 the SERVICE CHECK the rollback runs before disarming: three messages published, read live and replayed from the start through a pair of peers is ok; a reader that receives nothing makes it NOT ok, and it says why (the reader never saw the priming message)',
-    good.ok === true && good.published === 3 && good.readLive === 3 && good.replayed === 3 && bad.ok === false && bad.readLive === 0 && typeof bad.why === 'string' && bad.why.includes('priming'), JSON.stringify({ good, bad }));
+  check('5 the SERVICE CHECK the rollback runs before disarming: three messages published, read live and replayed from the start through a pair of peers, with the SAME message ids live and on replay, is ok; a replay that returns another message id for one of them is NOT ok though all three counts are three; a reader that receives nothing makes it NOT ok, and it says why (the reader never saw the priming message)',
+    good.ok === true && good.published === 3 && good.readLive === 3 && good.replayed === 3 && good.idsMatch === 3 && good.ids.every((i) => i.live.length === 1 && i.live[0] === i.replay[0]) && swapped.ok === false && swapped.idsMatch < 3 && /ids differ/.test(swapped.why) && bad.ok === false && bad.readLive === 0 && typeof bad.why === 'string' && bad.why.includes('priming'), JSON.stringify({ good, bad }));
 }
 { // 6 a witness that never attaches is an error, not a row of unconfirmed messages
   const deafWitness = Object.create(witPeer.peer); deafWitness.sub = async (d, h, o) => witPeer.peer.sub(d, () => {}, o);
