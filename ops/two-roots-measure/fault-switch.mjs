@@ -1,0 +1,130 @@
+// =====================================================================
+// fault-switch.mjs — TEST-ONLY, user-space impairment of routed frames
+// between named relays (Two-Roots testnet measurement plan v0.3, option a;
+// David 2026-12-23: build and validate locally).
+//
+// WHAT IT IS. A wrapper round AxonaManager.prototype._route and ._send. Every
+// frame of a hand-over leaves a relay through one of the two. For a frame
+// whose TARGET is a named peer and whose TYPE is listed, the switch may DROP
+// it, DELAY it (queued per target, order kept), or do neither. It shapes
+// FRAMES. It is not packet loss: nothing below it retransmits a dropped frame.
+//
+// WHAT IT IS NOT. Not in the kernel. Not on any production relay. It does
+// nothing at all unless TWO_ROOTS_FAULT_CONTROL names a readable control file
+// whose `enabled` is true.
+//
+// CONTROL FILE (JSON, re-read when its mtime changes, checked every 250 ms):
+//   { "enabled": true, "seed": 1,
+//     "peers": ["<66-hex node id>", ...],        // frames TO these are eligible
+//     "types": ["pubsub:pullup", ...] | null,    // null = every hand-over type
+//     "dropPct": 0..100,                         // seeded, per eligible frame
+//     "delayMs": 0,                              // queued delay, order kept per target
+//     "burst": { "deadMs": 3000, "periodMs": 10000, "t0": <epoch ms> } | null,
+//     "cutFrom": <epoch ms> | null, "cutTo": <epoch ms> | null }   // everything eligible dropped in [cutFrom, cutTo)
+// Removing the file, or enabled:false, DISABLES it: queued delayed frames are
+// discarded (and counted), and every later frame passes untouched.
+//
+// LOG (JSONL, TWO_ROOTS_FAULT_LOG): one row per eligible frame:
+//   { at, action: "pass"|"drop"|"delay"|"discard", why, type, to, corr, delayMs, n }
+// `to` is the first 10 hex of the target and `corr` the first 8 of the round id.
+// =====================================================================
+import { readFileSync, statSync, appendFileSync } from 'node:fs';
+
+export const HANDOVER_TYPES = ['pubsub:mergeoffer', 'pubsub:pullup', 'pubsub:replayup', 'pubsub:replayack', 'pubsub:mergeclosed', 'pubsub:sub'];
+
+const lc = (h) => String(h).toLowerCase();
+const hexOf = (big) => (typeof big === 'bigint' ? big.toString(16).padStart(66, '0') : lc(big));
+function mulberry32(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CONTROL || null, logPath = process.env.TWO_ROOTS_FAULT_LOG || null, now = () => Date.now(), pollMs = 250 } = {}) {
+  const st = { ctl: null, mtime: -1, rand: null, seed: null, n: 0, queues: new Map(), gen: 0, counts: { pass: 0, drop: 0, delay: 0, discard: 0 }, rows: [], timer: null, installed: [] };
+  const log = (row) => {
+    st.counts[row.action]++; row.n = ++st.n; st.rows.push(row);
+    if (st.rows.length > 5000) st.rows.shift();
+    if (logPath) { try { appendFileSync(logPath, JSON.stringify(row) + '\n'); } catch { /* the log is evidence only */ } }
+  };
+  const disable = (why) => {
+    if (st.ctl) st.gen++;                                    // every queued delayed frame belongs to a dead generation
+    st.ctl = null; st.mtime = -1;
+    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, to: f.to, corr: f.corr, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
+    st.queues.clear();
+  };
+  const refresh = () => {
+    if (!controlPath) { if (st.ctl) disable('no-control-path'); return; }
+    let m; try { m = statSync(controlPath).mtimeMs; } catch { if (st.ctl || st.mtime !== -1) disable('control-removed'); st.mtime = -1; return; }
+    if (m === st.mtime) return;
+    let c; try { c = JSON.parse(readFileSync(controlPath, 'utf8')); } catch { disable('control-unreadable'); st.mtime = m; return; }
+    st.mtime = m;
+    if (!c || c.enabled !== true) { disable('disabled'); return; }
+    if (!st.ctl) st.gen++;
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+      burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
+    if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
+  };
+  /** Decide and act for one outgoing frame. `send` performs the real send and returns its promise. */
+  const handle = (targetHex, type, payload, send) => {
+    refresh();
+    const c = st.ctl;
+    if (!c || !c.peers.has(targetHex) || !c.types.has(type)) return send();
+    // A subscribe is a hand-over frame only when it carries the round's completion.
+    if (type === 'pubsub:sub' && !(payload && payload.merge)) return send();
+    const t = now();
+    const base = { at: t, type, to: targetHex.slice(0, 10), corr: String(payload?.corr ?? payload?.merge?.corr ?? '').slice(0, 8) };
+    if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
+    if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
+    if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
+    if (c.delayMs > 0) {
+      // QUEUED delay, order kept: a frame is sent no earlier than its own
+      // arrival + delayMs and never before the frame queued ahead of it.
+      const q = st.queues.get(targetHex) || { tail: Promise.resolve(), pending: new Set() };
+      st.queues.set(targetHex, q);
+      const gen = st.gen, due = t + c.delayMs;
+      let resolve; const out = new Promise((res) => { resolve = res; });
+      const f = { type, to: base.to, corr: base.corr, resolve, done: false };
+      q.pending.add(f);
+      log({ ...base, action: 'delay', why: 'delay', delayMs: c.delayMs });
+      q.tail = q.tail.then(() => new Promise((res) => setTimeout(res, Math.max(0, due - now())))).then(() => {
+        q.pending.delete(f);
+        if (f.done || gen !== st.gen) return;                 // discarded by a disable
+        f.done = true;
+        return Promise.resolve().then(send).then(resolve, (e) => resolve({ consumed: false, error: String(e?.message || e) }));
+      });
+      return out;
+    }
+    log({ ...base, action: 'pass', why: 'eligible', delayMs: 0 });
+    return send();
+  };
+  /** Wrap a manager CLASS. Idempotent per class. Returns an uninstall function. */
+  const install = (ManagerClass) => {
+    const P = ManagerClass.prototype;
+    if (P.__twoRootsFaultSwitch) return () => {};
+    const route = P._route, sendFn = P._send;
+    P._route = function (targetBig, type, payload) { return handle(hexOf(targetBig), type, payload, () => route.call(this, targetBig, type, payload)); };
+    P._send = function (type, payload) {
+      const via = Array.isArray(payload?.via) && payload.via.length ? lc(payload.via[0]) : null;
+      if (!via) return sendFn.call(this, type, payload);
+      return handle(via, type, payload, () => sendFn.call(this, type, payload));
+    };
+    P.__twoRootsFaultSwitch = true;
+    const un = () => { P._route = route; P._send = sendFn; delete P.__twoRootsFaultSwitch; };
+    st.installed.push(un);
+    return un;
+  };
+  const start = () => { if (!st.timer) { st.timer = setInterval(refresh, pollMs); st.timer.unref?.(); } };
+  const stop = () => { if (st.timer) clearInterval(st.timer); st.timer = null; disable('stopped'); for (const un of st.installed.splice(0)) un(); };
+  return { install, refresh, start, stop, state: st, counts: () => ({ ...st.counts }), rows: () => st.rows.slice() };
+}
+
+// PRELOAD USE:  node --import /abs/path/fault-switch.mjs src/index.js
+// Only when TWO_ROOTS_FAULT_CONTROL is set. It wraps the AxonaManager the
+// relay itself resolves, from the relay's own working directory.
+if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD === '1') {
+  const { createRequire } = await import('node:module');
+  const { pathToFileURL } = await import('node:url');
+  const req = createRequire(pathToFileURL(process.cwd() + '/').href);
+  const mod = await import(pathToFileURL(req.resolve('@axona/protocol/src/pubsub/AxonaManager.js')).href);
+  const sw = createFaultSwitch();
+  sw.install(mod.AxonaManager); sw.start();
+  globalThis.__twoRootsFaultSwitch = sw;
+  console.error('[two-roots fault-switch] installed; control ' + process.env.TWO_ROOTS_FAULT_CONTROL);
+}
