@@ -69,8 +69,17 @@ const validRecord = (snap) => {
   if (!(snap.verify?.urls?.length >= 1) || !(snap.verify?.commands?.length >= 1)) return 'no service check recorded (at least one health url and one command are required)';
   return null;
 };
+// PROCESS IDENTITY. A pid is a number the system reuses. A process is known by its pid
+// AND the time it started, and both are written in the run's MANIFEST when this run
+// starts it (or is told of it by `register`). Before any signal the process at that pid
+// must have the SAME start time as the manifest says. A relay in an allowed directory
+// that the manifest does not name is somebody's, not this run's, and is left alone.
+const startOf = (pid) => sh('ps', ['-o', 'lstart=', '-p', String(pid)]) || null;
+const manifestOf = (dir, runId) => { try { const m = J(join(dir, 'manifest.json')); return m.runId === runId ? m : { runId, slots: {}, probes: {} }; } catch { return { runId, slots: {}, probes: {} }; } };
+const saveManifest = (dir, m) => writeFileSync(join(dir, 'manifest.json'), JSON.stringify(m, null, 1));
+const isThat = (rec) => !!rec && alive(rec.pid) && !!rec.start && startOf(rec.pid) === rec.start;
 const watchdogOf = (dir) => { try { return J(join(dir, 'watchdog.json')); } catch { return null; } };
-const isWatchdog = (pid, dir, runId) => { if (!alive(pid)) return false; const c = cmdOf(pid); return c.includes('rollback.mjs') && c.includes(' watchdog ') && c.includes(dir) && c.includes(runId); };
+const isWatchdog = (w, dir, runId) => { if (!w || !isThat(w)) return false; const c = cmdOf(w.pid); return c.includes('rollback.mjs') && c.includes(' watchdog ') && c.includes(dir) && c.includes(runId); };
 
 async function snapshot(dir, rest) {
   mkdirSync(dir, { recursive: true });
@@ -78,7 +87,7 @@ async function snapshot(dir, rest) {
   const testCwds = flagAll(rest, '--test-cwd').map((d) => { try { return realpathSync(d); } catch { throw new Error(`snapshot: --test-cwd ${d} does not exist`); } });   // as the system reports a working directory
   const pairs = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && ['--url', '--cmd', '--test-cwd'].includes(rest[i - 1])));
   const old = watchdogOf(dir);
-  if (old && isWatchdog(old.pid, dir, old.runId)) throw new Error('snapshot: a watchdog of an earlier run is still armed in this state directory; restore and disarm it first');
+  if (old && isWatchdog(old, dir, old.runId)) throw new Error('snapshot: a watchdog of an earlier run is still armed in this state directory; restore and disarm it first');
   if (pairs.length !== EXPECT) throw new Error(`snapshot: ${pairs.length} relays named, ${EXPECT} required`);
   if (urls.length < 1 || commands.length < 1) throw new Error('snapshot: at least one --url (health check) and one --cmd (service check) are required; a restore with nothing to check verifies nothing');
   const relays = [];
@@ -89,7 +98,7 @@ async function snapshot(dir, rest) {
     const d = describe(pid);
     if (!d.cwd) throw new Error(`snapshot: cannot read the working directory of ${name}`);
     if (!/(^|\s)src\/index\.js(\s|$)/.test(d.command)) throw new Error(`snapshot: ${name} is not a relay process`);
-    relays.push({ name, pidfile, log: pidfile.replace(/\.pid$/, '.log'), pid, ...d });
+    relays.push({ name, pidfile, log: pidfile.replace(/\.pid$/, '.log'), pid, start: startOf(pid), ...d });
   }
   if (new Set(relays.map((r) => r.pid)).size !== EXPECT) throw new Error('snapshot: two names share one process');
   const snap = { runId: randomBytes(12).toString('hex'), at: Date.now(), relays, control: join(dir, 'control.json'), probes: join(dir, 'probes'), testCwds, verify: { urls, commands } };
@@ -99,6 +108,7 @@ async function snapshot(dir, rest) {
   if (existsSync(join(dir, 'result.json'))) { const prev = (() => { try { return J(join(dir, 'result.json')); } catch { return {}; } })(); writeFileSync(join(dir, `result.previous-${prev.runId || 'unbound'}-${Date.now()}.json`), JSON.stringify(prev)); rmSync(join(dir, 'result.json'), { force: true }); }
   rmSync(join(dir, 'watchdog.json'), { force: true });
   writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(snap, null, 1));
+  saveManifest(dir, { runId: snap.runId, slots: {}, probes: {} });   // an empty manifest for THIS run; an earlier run's is gone
   console.log(`snapshot: ${relays.length} relays recorded, run ${snap.runId.slice(0, 8)}`);
 }
 
@@ -155,28 +165,39 @@ async function restore(dir, by) {
     const bad = validRecord(snap);
     if (bad) throw new Error(`the record is not usable: ${bad}. Nothing was stopped, started or verified`);
     // 2 probes of THIS run stopped. A probe is started with the run id on its command line.
-    let probes = 0, foreign = 0;
+    const man = manifestOf(dir, snap.runId);
+    let probes = 0;
+    // (a) every probe the manifest names, found by pid AND start time
+    for (const [f, rec] of Object.entries(man.probes)) {
+      if (isThat(rec) && cmdOf(rec.pid).includes(snap.runId)) { if (await stopPid(rec.pid)) probes++; else { ok = false; steps.push(`probe ${f} did NOT exit`); } }
+      delete man.probes[f];
+    }
+    // (b) a pid file in the probes directory that the manifest does not vouch for is removed, and its process left alone
     if (existsSync(snap.probes)) for (const f of readdirSync(snap.probes)) if (f.endsWith('.pid')) {
       const pid = readPid(join(snap.probes, f));
-      if (alive(pid)) {
-        if (cmdOf(pid).includes(snap.runId)) { if (await stopPid(pid)) probes++; else { ok = false; steps.push(`probe ${f} did NOT exit`); } }
-        else { foreign++; steps.push(`probe file ${f} names a process that is not a probe of this run: NOT signalled`); }
-      }
+      if (alive(pid)) steps.push(`probe file ${f} names a process the manifest of this run does not: NOT signalled`);
       rmSync(join(snap.probes, f), { force: true });
     }
+    saveManifest(dir, man);
     steps.push(`probes stopped: ${probes}`);
     // 3 relays as recorded
     let left = 0, restarted = 0;
     for (const r of snap.relays) {
       const pid = readPid(r.pidfile);
-      if (alive(pid)) {
-        const d = describe(pid);
-        if (same(d, r)) { left++; continue; }
-        if (ownedRelay(d, r, snap)) {
-          if (!(await stopPid(pid))) { ok = false; steps.push(`${r.name}: the relay under test did NOT exit; the recorded relay was NOT started beside it`); continue; }
-        } else steps.push(`${r.name}: the pid file names a process that is not a relay of this run: NOT signalled`);
+      const rec = man.slots[r.name] ?? null;                      // what THIS run started, or was told of, in this slot
+      if (alive(pid) && same(describe(pid), r)) { left++; continue; }
+      // The slot's own process, by the manifest: pid AND start time AND a relay in an allowed directory.
+      let blocked = false;
+      if (isThat(rec)) {
+        if (ownedRelay(describe(rec.pid), r, snap)) { if (!(await stopPid(rec.pid))) { ok = false; blocked = true; steps.push(`${r.name}: the relay under test did NOT exit; the recorded relay was NOT started beside it`); } }
+        else steps.push(`${r.name}: the manifest's process is no longer a relay: NOT signalled`);
       }
-      startRelay(r); restarted++;
+      // What the pid file names, when that is something else: never signalled.
+      if (alive(pid) && !(rec && rec.pid === pid)) steps.push(`${r.name}: the pid file names a process the manifest of this run does not: NOT signalled`);
+      if (blocked) continue;
+      const np = startRelay(r); restarted++;
+      man.slots[r.name] = { pid: np, start: startOf(np), role: 'restored' };
+      saveManifest(dir, man);
     }
     steps.push(`relays left as they were: ${left}; restarted on the recorded build and settings: ${restarted}`);
     // 4 verify
@@ -205,11 +226,11 @@ function arm(dir, seconds) {
   const bad = validRecord(snap); if (bad) { console.log(`arm REFUSED: ${bad}`); return false; }
   if (!(seconds > 0)) { console.log('arm REFUSED: a positive number of seconds is required'); return false; }
   const old = watchdogOf(dir);
-  if (old && isWatchdog(old.pid, dir, old.runId)) { console.log('arm REFUSED: a watchdog is already armed in this state directory'); return false; }
+  if (old && isWatchdog(old, dir, old.runId)) { console.log('arm REFUSED: a watchdog is already armed in this state directory'); return false; }
   const out = openSync(join(dir, 'watchdog.log'), 'a');
   const child = spawn(process.execPath, [new URL(import.meta.url).pathname, 'watchdog', dir, String(seconds), snap.runId], { detached: true, stdio: ['ignore', out, out] });
   child.unref();
-  writeFileSync(join(dir, 'watchdog.json'), JSON.stringify({ pid: child.pid, runId: snap.runId, armedAt: Date.now(), seconds }));
+  writeFileSync(join(dir, 'watchdog.json'), JSON.stringify({ pid: child.pid, start: startOf(child.pid), runId: snap.runId, armedAt: Date.now(), seconds }));
   writeFileSync(join(dir, 'watchdog.pid'), String(child.pid));
   console.log(`watchdog armed for run ${snap.runId.slice(0, 8)}: restores in ${seconds} s unless disarmed`);
   return true;
@@ -225,7 +246,7 @@ async function disarm(dir) {
   if (w && w.runId !== snap.runId) return refuse('the watchdog on record belongs to another run');
   if (w && !(Number(r.at) >= Number(w.armedAt))) return refuse('the result on record is older than the watchdog');
   if (w && alive(w.pid)) {
-    if (!isWatchdog(w.pid, dir, snap.runId)) console.log('the recorded watchdog pid now names another process: NOT signalled');
+    if (!isWatchdog(w, dir, snap.runId)) console.log('the recorded watchdog pid now names another process: NOT signalled');
     else if (!(await stopPid(w.pid))) return refuse('the watchdog did not exit');
   }
   rmSync(join(dir, 'watchdog.pid'), { force: true }); rmSync(join(dir, 'watchdog.json'), { force: true });
@@ -245,5 +266,23 @@ try {
   }
   else if (cmd === 'restore') { const i = rest.indexOf('--by'); const ok = await restore(dir, i >= 0 ? rest[i + 1] : 'controller'); process.exit(ok ? 0 : 1); }
   else if (cmd === 'disarm') process.exit((await disarm(dir)) ? 0 : 1);
-  else { console.error('usage: rollback.mjs snapshot|arm|restore|disarm <stateDir> ...'); process.exit(2); }
+  else if (cmd === 'register' || cmd === 'register-probe') {
+    // The controller tells the run what it started: `register <dir> <slot> <pid>` for a relay under test,
+    // `register-probe <dir> <name> <pid>` for a probe. The pid's START TIME is read now and kept with it.
+    const snap = J(join(dir, 'snapshot.json')); const [name, pidStr] = rest; const pid = parseInt(pidStr, 10);
+    if (!alive(pid)) throw new Error(`${cmd}: ${pid} is not running`);
+    const man = manifestOf(dir, snap.runId);
+    if (cmd === 'register') {
+      const r = snap.relays.find((x) => x.name === name); if (!r) throw new Error(`register: ${name} is not a slot of this record`);
+      const d = describe(pid);
+      if (!(snap.testCwds || []).includes(d.cwd) || !/(^|\s)src\/index\.js(\s|$)/.test(d.command)) throw new Error(`register: ${pid} is not a relay in a declared build under test`);
+      if (Object.entries(man.slots).some(([n, x]) => n !== name && x.pid === pid)) throw new Error('register: that process is already another slot\'s');
+      man.slots[name] = { pid, start: startOf(pid), role: 'under-test' };
+    } else {
+      if (!cmdOf(pid).includes(snap.runId)) throw new Error('register-probe: the process does not carry this run\'s id on its command line');
+      man.probes[name] = { pid, start: startOf(pid) };
+    }
+    saveManifest(dir, man); console.log(`${cmd}: ${name} recorded`);
+  }
+  else { console.error('usage: rollback.mjs snapshot|register|register-probe|arm|restore|disarm <stateDir> ...'); process.exit(2); }
 } catch (e) { console.error(String(e?.message || e)); process.exit(1); }

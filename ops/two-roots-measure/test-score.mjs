@@ -4,8 +4,8 @@
 //   node ops/two-roots-measure/test-score.mjs /abs/path/to/kernel-worktree
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseRelayLine, parseRelayLog, scoreRounds, summarize, rootIntervals, faultSummary } from './score.mjs';
-import { createFaultSwitch } from './fault-switch.mjs';
+import { parseRelayLine, parseRelayLog, parseObsLog, judge, scoreRounds, summarize, rootIntervals, faultSummary } from './score.mjs';
+import { createFaultSwitch, installObservationLog } from './fault-switch.mjs';
 
 const K = process.argv[2];
 if (!K) { console.error('usage: test-score.mjs <kernel worktree>'); process.exit(2); }
@@ -98,6 +98,7 @@ console.log('test-score: reading a run from relay log lines and fault-switch row
   const { splitScene, idHex } = await import(pathToFileURL(join(K, 'test/lib/mergeFixture.mjs')).href);
   const { AxonaManager } = await import(pathToFileURL(join(K, 'src/pubsub/AxonaManager.js')).href);
   const sw = createFaultSwitch({ controlPath: null });
+  const seen = []; const unObs = installObservationLog(AxonaManager, { sink: (row) => seen.push(row) });
   const S = await splitScene('score-real', { wOpts: { cutover: true }, lOpts: { cutover: true } });
   S.wRole.epoch = 5; S.lRole.epoch = 6; S.W.am.saturated = () => false; S.Ln.am.saturated = () => false;
   for (let k = 10; k < 16; k++) await S.stamp(S.W, k, 20_000);
@@ -109,7 +110,23 @@ console.log('test-score: reading a run from relay log lines and fault-switch row
   check('6 REAL ROWS: one hand-over between two managers of the kernel under test, its log rows written as relay lines and read back: ONE round, complete, seen at both relays, the same number of frames sent as applied (three or more), no step missing, the root moved once',
     rounds.length === 1 && r.end === 'complete' && r.relays.length === 2 && r.framesSent >= 3 && r.framesSent === r.framesApplied && r.firstMissing === null && r.movedRoot === true,
     JSON.stringify(rounds.map((x) => ({ end: x.end, sent: x.framesSent, applied: x.framesApplied, missing: x.firstMissing, relays: x.relays }))));
+  unObs();
+  // the same hand-over read from the OBSERVATION log alone
+  const obsRows = parseObsLog(seen.map((r2) => JSON.stringify(r2)).join('\n'), 'both');
+  const o = scoreRounds(obsRows)[0];
+  // and from both sources at once: one round, not two, and no row counted twice
+  const both = scoreRounds([...asLines(S.W, 'both'), ...asLines(S.Ln, 'both'), ...obsRows])[0];
+  check('6b THE OBSERVATION LOG: the same hand-over, read from rows stamped in ms when this process saw the kernel log them. The round reads the same (complete, same frames), and the two intervals that the relay log knows only to the second are now known to the millisecond and LABELLED as observation times, never as times the kernel recorded. Read from both sources together it is still ONE round with each frame counted once',
+    !!o && o.end === 'complete' && o.framesSent === r.framesSent && o.framesApplied === r.framesApplied && o.boundToFirstFrame.resMs === 1 && o.lastFrameToStep5.resMs === 1 && o.lastFrameToStep5.timeKind === 'observation' && o.maxSendGap.timeKind === 'kernel'
+    && both.framesSent === r.framesSent && both.framesApplied === r.framesApplied && seen.every((s2) => /^(merge-|root-transition|root-verify-demote|split-union-pull)/.test(s2.ev)) && seen.some((s2) => s2.ev === 'root-transition'),
+    JSON.stringify({ o: o && { end: o.end, sent: o.framesSent, b: o.boundToFirstFrame, l: o.lastFrameToStep5 }, both: both && [both.framesSent, both.framesApplied], seen: seen.length }));
   sw.stop();
+}
+{ // 7 a threshold inside the resolution is inconclusive
+  const v = (ms, resMs) => judge({ ms, resMs }, 15000).verdict;
+  check('7 THRESHOLDS: 14 600 ms known to the second against a 15 000 ms threshold is INCONCLUSIVE (the true value may be either side), as is 15 400 ms; 13 900 ms is below and 16 100 ms is above. Known to the millisecond, 14 600 is below and 15 400 is above. An interval that was never measured says so',
+    v(14600, 1000) === 'inconclusive' && v(15400, 1000) === 'inconclusive' && v(13900, 1000) === 'below' && v(16100, 1000) === 'above' && v(14600, 1) === 'below' && v(15400, 1) === 'above' && judge(null, 15000).verdict === 'not-measured',
+    JSON.stringify([v(14600, 1000), v(15400, 1000), v(13900, 1000), v(16100, 1000)]));
 }
 console.log(`\ntest-score: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

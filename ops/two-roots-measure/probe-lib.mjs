@@ -91,47 +91,80 @@ export async function runReader(peer, desc, { run = null, since = 'all', settleM
 }
 
 /**
- * One outcome per message, with the EVIDENCE kept: the message id the witness
- * saw and the id (or ids) the fresh reader saw. Ids are COMPARED, never assumed
- * equal because the run and index match.
+ * One outcome per EXPECTED message, with the EVIDENCE kept: the message id the
+ * witness saw and the id (or ids) the fresh reader saw. Ids are COMPARED, never
+ * assumed equal because the run and index match.
+ *
+ * `expectedKeys` is supplied by the controller, apart from what the publisher
+ * reports: the keys ("run:k") this run was meant to write. A key the publisher
+ * never attempted is `not-attempted`. With no expected keys nothing was scored,
+ * and a run that scored nothing is never clean.
+ *
+ * EXACTLY ONCE, per key: ONE live echo at the witness and ONE delivery to the
+ * fresh reader, under ONE message id, and that id under no other key.
  *
  * `storedIds` is what the controller read at the root: a Set of message ids, or
- * null for NOT READ. The three states are kept apart:
- *   storage 'not-read'      nothing was read; `stored` is null on every row
- *   storage 'consistent'    every delivered message's id is in the set
- *   storage 'contradicted'  a delivered message is absent from the set (an
- *                           empty set contradicts every delivered message)
- * `clean` means: every message ok, no stray, no missing or differing id, and
- * storage not contradicted. `full` means clean AND storage read and consistent.
- * A run whose storage was not read is never `full`.
+ * null for NOT READ:
+ *   storage 'not-read'          nothing was read; `stored` is null on every row
+ *   storage 'nothing-to-check'  storage was read but no message was delivered
+ *   storage 'consistent'        every delivered message's id is in the set
+ *   storage 'contradicted'      a delivered message is absent from the set
+ * `clean`: coverage complete and nonempty, every message ok, no stray, storage
+ * not contradicted. `full`: clean AND storage read and consistent. Only a
+ * `full` run may be reported as "storage verified".
  */
-export function reconcile(pub, reader, storedIds = null) {
+export function reconcile(pub, reader, storedIds = null, { expectedKeys = null } = {}) {
+  const byKey = new Map(pub.rows.map((r) => [r.key, r]));
+  const expected = expectedKeys ? [...expectedKeys] : pub.rows.map((r) => r.key);
+  const idKeys = new Map();   // message id -> the keys it was seen under
+  const note = (id, key) => { if (!id) return; if (!idKeys.has(id)) idKeys.set(id, new Set()); idKeys.get(id).add(key); };
+  for (const r of pub.rows) for (const id of (r.msgIds ?? (r.msgId ? [r.msgId] : []))) note(id, r.key);
+  for (const [key, set] of (reader.idsAll ?? new Map())) for (const id of set) note(id, key);
   const out = [];
-  for (const r of pub.rows) {
-    const fresh = reader.counts.get(r.key) || 0;
+  for (const key of expected) {
+    const r = byKey.get(key);
+    const fresh = reader.counts.get(key) || 0;
+    if (!r) { out.push({ key, k: Number(key.split(':').pop()), sent: false, confirmed: false, confirmMs: null, witnessId: null, freshId: null, witnessIds: [], freshIds: [], liveEchoes: 0, stored: null, freshReads: fresh, outcome: fresh > 0 ? 'not-attempted-yet-read' : 'not-attempted', sendError: null }); continue; }
     const witnessIds = [...(r.msgIds ?? (r.msgId ? [r.msgId] : []))];
-    const freshIds = [...(reader.idsAll?.get(r.key) ?? (reader.ids?.get(r.key) ? [reader.ids.get(r.key)] : []))];
+    const freshIds = [...(reader.idsAll?.get(key) ?? (reader.ids?.get(key) ? [reader.ids.get(key)] : []))];
     const witnessId = witnessIds[0] ?? null, freshId = freshIds[0] ?? null;
+    const ids = new Set([...witnessIds, ...freshIds]);
     let outcome;
     if (r.sentAt === null) outcome = fresh > 0 ? 'send-failed-yet-read' : 'send-failed';
     else if (fresh > 1) outcome = 'duplicated';
     else if (r.confirmedAt === null) outcome = fresh === 1 ? 'sent-unconfirmed-read-once' : 'sent-unconfirmed-unread';
     else if (fresh !== 1) outcome = 'confirmed-but-unread';
-    else if (witnessIds.length > 1 || freshIds.length > 1) outcome = 'id-ambiguous';          // one run:k under two message ids
+    else if ((r.echoes ?? 1) > 1) outcome = 'duplicated-live';                                 // the witness was delivered it more than once
+    else if (witnessIds.length > 1 || freshIds.length > 1) outcome = 'id-ambiguous';          // one key under two message ids
     else if (!witnessId || !freshId) outcome = 'id-missing';                                  // delivered, but an id was not seen: not evidence
     else if (witnessId !== freshId) outcome = 'id-mismatch';                                  // the witness and the fresh reader saw different messages
+    else if ([...ids].some((id) => idKeys.get(id).size > 1)) outcome = 'id-reused';            // one message id under two keys
     else outcome = 'ok';
-    const ids = new Set([...witnessIds, ...freshIds]);
     const stored = storedIds === null ? null : (ids.size === 0 ? null : [...ids].every((id) => storedIds.has(id)));
-    out.push({ key: r.key, k: r.k, sent: r.sentAt !== null, confirmed: r.confirmedAt !== null, confirmMs: r.confirmedAt !== null && r.sentAt !== null ? r.confirmedAt - r.sentAt : null,
-      witnessId, freshId, witnessIds, freshIds, stored, freshReads: fresh, outcome, sendError: r.sendError });
+    out.push({ key, k: r.k, sent: r.sentAt !== null, confirmed: r.confirmedAt !== null, confirmMs: r.confirmedAt !== null && r.sentAt !== null ? r.confirmedAt - r.sentAt : null,
+      witnessId, freshId, witnessIds, freshIds, liveEchoes: r.echoes ?? null, stored, freshReads: fresh, outcome, sendError: r.sendError });
   }
   const counts = {}; for (const o of out) counts[o.outcome] = (counts[o.outcome] || 0) + 1;
-  const strays = [...reader.counts.keys()].filter((k) => !pub.rows.some((r) => r.key === k)).length;
+  const exp = new Set(expected);
+  const strays = [...new Set([...reader.counts.keys(), ...pub.rows.map((r) => r.key)])].filter((k) => !exp.has(k)).length;   // read, or written, outside the expected set
+  const attempted = out.filter((o) => !o.outcome.startsWith('not-attempted')).length;
+  const coverage = { expected: expected.length, attempted, complete: expected.length > 0 && attempted === expected.length };
   const delivered = out.filter((o) => o.freshReads > 0 || o.confirmed);
-  const storage = storedIds === null ? 'not-read' : (delivered.every((o) => o.stored === true) ? 'consistent' : 'contradicted');
-  const clean = out.every((o) => o.outcome === 'ok') && strays === 0 && storage !== 'contradicted';
-  return { messages: out, counts, total: out.length, strays, storage, clean, full: clean && storage === 'consistent' };
+  const storage = storedIds === null ? 'not-read' : (delivered.length === 0 ? 'nothing-to-check' : (delivered.every((o) => o.stored === true) ? 'consistent' : 'contradicted'));
+  const clean = coverage.complete && out.every((o) => o.outcome === 'ok') && strays === 0 && storage !== 'contradicted';
+  return { messages: out, counts, total: out.length, coverage, strays, storage, clean, full: clean && storage === 'consistent' };
+}
+
+/**
+ * THE EMPTY HAND-OVER is scored on its own, before any scored message is sent.
+ * It is empty only if every fact below was READ and is as stated; a fact not
+ * read is `null` and the phase is then `unverified`, never `empty`.
+ */
+export function scoreEmptyPhase({ sentBeforeRelease, storedAtOldRoot, storedAtNewRoot, primes }) {
+  const facts = { publisherSentNothing: Number.isInteger(sentBeforeRelease) ? sentBeforeRelease === 0 : null, noPrimingMessage: Number.isInteger(primes) ? primes === 0 : null,
+    oldRootHeldNothing: storedAtOldRoot instanceof Set ? storedAtOldRoot.size === 0 : null, newRootHeldNothing: storedAtNewRoot instanceof Set ? storedAtNewRoot.size === 0 : null };
+  const vals = Object.values(facts);
+  return { facts, verdict: vals.some((v) => v === false) ? 'not-empty' : (vals.some((v) => v === null) ? 'unverified' : 'empty') };
 }
 
 /** The service check the rollback runs before it disarms: publish, read back live, and replay from the start, through a given pair of peers. Message ids are compared between the live read and the replay. */

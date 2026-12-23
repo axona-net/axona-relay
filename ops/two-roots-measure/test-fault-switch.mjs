@@ -202,6 +202,22 @@ async function emptyScene(name) {
     plain === 0 && merge === 1 && otherTopic === 1 && sw.rows().slice(n0).length === 2 && last.action === 'drop' && last.topic === tHex.slice(0, 12), JSON.stringify({ plain, merge, otherTopic, total: sw.rows().slice(n0).length, last }));
   await S.drain(20);
 }
+{ // 13. the paired control for ordinary sync
+  const S = await scene('fs-sync', 1);
+  const tHex = idHex(S.Lt.topicId).toLowerCase();
+  const pull = () => S.W.am._route(S.lId, 'pubsub:pullup', { topicId: tHex, sinceHw: 0, parentId: S.aHex });
+  const n0 = sw.rows().length;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, sync: true });   // sync asked for, but NO topics: stays off
+  pull(); const unscoped = sw.rows().length - n0;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, sync: true, topics: ['ffffffffffff'] });
+  pull(); const other = sw.rows().length - n0;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, sync: true, topics: [tHex.slice(0, 12)] });
+  pull(); S.W.am._route(S.lId, 'pubsub:sub', { topicId: tHex, subscriberId: S.aHex });   // an ordinary subscribe is still never touched
+  const rowsNow = sw.rows().slice(n0);
+  check('13 THE PAIRED CONTROL (off unless asked): with sync:true and NO topics an ordinary sync pull is left alone; with another topic named it is left alone; with THIS topic named it is dropped, and its row says sync:true with an empty round id so it is never counted as a hand-over frame. An ordinary subscribe is not touched in any mode',
+    unscoped === 0 && other === 0 && rowsNow.length === 1 && rowsNow[0].action === 'drop' && rowsNow[0].sync === true && rowsNow[0].corr === '' && rowsNow[0].type === 'pubsub:pullup', JSON.stringify({ unscoped, other, rows: rowsNow }));
+  await S.drain(20);
+}
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();

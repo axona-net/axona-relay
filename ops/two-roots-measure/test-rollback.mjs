@@ -70,7 +70,7 @@ check('1 SNAPSHOT records six relays: directory, command, git commit and the all
   s.out.slice(0, 200));
 
 // The "run": relays swapped to the build under test, the fault switch on, a probe running.
-const swap = async () => { for (const n of NAMES) { const old = pidOf(pf(n)); try { process.kill(old, 'SIGKILL'); } catch { /* */ } track(startDummy(n, test, { CUTOVER: '1', RELAY_TUI: '0', BRIDGE_URL: 'wss://sandbox.invalid', TWO_ROOTS_SANDBOX_GROUP: n.slice(6, 8), TWO_ROOTS_SANDBOX_FAULT: '1' })); } writeFileSync(join(state, 'control.json'), '{"enabled":true}'); const p = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'probe', currentRun()], { detached: true, stdio: 'ignore' }); p.unref(); track(p.pid); writeFileSync(join(state, 'probes', 'publisher.pid'), String(p.pid)); await sleep(300); return p.pid; };
+const swap = async () => { for (const n of NAMES) { const old = pidOf(pf(n)); try { process.kill(old, 'SIGKILL'); } catch { /* */ } const np = track(startDummy(n, test, { CUTOVER: '1', RELAY_TUI: '0', BRIDGE_URL: 'wss://sandbox.invalid', TWO_ROOTS_SANDBOX_GROUP: n.slice(6, 8), TWO_ROOTS_SANDBOX_FAULT: '1' })); await sleep(120); const g = run(['register', state, n, String(np)]); if (g.code !== 0) throw new Error('register failed: ' + g.out); } writeFileSync(join(state, 'control.json'), '{"enabled":true}'); const p = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'probe', currentRun()], { detached: true, stdio: 'ignore' }); p.unref(); track(p.pid); writeFileSync(join(state, 'probes', 'publisher.pid'), String(p.pid)); await sleep(300); const g = run(['register-probe', state, 'publisher.pid', String(p.pid)]); if (g.code !== 0) throw new Error('register-probe failed: ' + g.out); return p.pid; };
 const currentRun = () => JSON.parse(readFileSync(join(state, 'snapshot.json'), 'utf8')).runId;
 const asRecorded = () => NAMES.every((n, i) => { const pid = pidOf(pf(n)); return alive(pid) && cwdOf(pid) === snap.relays[i].cwd; });
 const count = (dirSuffix) => NAMES.filter((n) => { const pid = pidOf(pf(n)); return alive(pid) && cwdOf(pid).endsWith(dirSuffix); }).length;
@@ -140,21 +140,37 @@ const count = (dirSuffix) => NAMES.filter((n) => { const pid = pidOf(pf(n)); ret
 { // 8 a number in a pid file is not an identity
   await swap();
   const bystander = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'not-a-relay'], { detached: true, stdio: 'ignore' }); bystander.unref(); track(bystander.pid);
-  const bystander2 = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'not-a-probe'], { detached: true, stdio: 'ignore' }); bystander2.unref(); track(bystander2.pid);
-  const lost = pidOf(pf(NAMES[0]));                                  // the relay under test whose pid file is about to be overwritten
-  writeFileSync(pf(NAMES[0]), String(bystander.pid));                // the pid file now names a process that is not a relay
-  writeFileSync(join(state, 'probes', 'reader.pid'), String(bystander2.pid));
+  const bystander2 = spawn('node', ['-e', 'setInterval(()=>{},1000)', 'not-a-probe', currentRun()], { detached: true, stdio: 'ignore' }); bystander2.unref(); track(bystander2.pid);
+  const lost = pidOf(pf(NAMES[0]));                                  // the relay under test in slot 1, which the run REGISTERED
+  writeFileSync(pf(NAMES[0]), String(bystander.pid));                // its pid file now names a process that is not a relay
+  writeFileSync(join(state, 'probes', 'reader.pid'), String(bystander2.pid));   // a probe pid file the manifest never heard of (even carrying the run id)
   const r = await runAsync(['restore', state, '--by', 'controller']);
   const res = JSON.parse(readFileSync(join(state, 'result.json'), 'utf8'));
   const spared = alive(bystander.pid) && alive(bystander2.pid);
-  const strayAlive = alive(lost);
-  try { process.kill(lost, 'SIGKILL'); } catch { /* */ }
+  check('8 A NUMBER IN A PID FILE IS NOT AN IDENTITY: a relay pid file and a probe pid file each name a process the run\'s manifest does not. Neither is signalled (both still alive) and the restore says so twice. The relay under test that the pid file no longer names is still FOUND, by the manifest (its pid and its start time), and stopped; six recorded relays are back and the restore verifies',
+    spared && r.code === 0 && res.ok === true && res.steps.filter((x2) => x2.includes('NOT signalled')).length === 2 && !alive(lost) && asRecorded() && count('build-original') === 6,
+    JSON.stringify({ spared, ok: res.ok, lostAlive: alive(lost), steps: res.steps }));
+  for (const b of [bystander.pid, bystander2.pid]) { try { process.kill(b, 'SIGKILL'); } catch { /* */ } }
+}
+{ // 8b an UNRELATED relay in the same directory (what a reused pid could be)
+  await swap();
+  const mine = pidOf(pf(NAMES[1]));
+  // somebody else's relay: the same entry point, the SAME directory under test, never registered with this run
+  const out = openSync(join(run1, 'stranger.log'), 'a');
+  const stranger = spawn('node', ['src/index.js'], { cwd: test, env: { ...process.env, CUTOVER: '1' }, detached: true, stdio: ['ignore', out, out] }); stranger.unref(); track(stranger.pid);
+  await sleep(200);
+  writeFileSync(pf(NAMES[1]), String(stranger.pid));                 // and slot 2's pid file names it, as a reused pid would
+  const reg = run(['register', state, NAMES[2], String(mine)]);      // one process cannot be registered as two slots
+  const r = await runAsync(['restore', state, '--by', 'controller']);
+  const res = JSON.parse(readFileSync(join(state, 'result.json'), 'utf8'));
+  const strangerAlive = alive(stranger.pid);
+  try { process.kill(stranger.pid, 'SIGKILL'); } catch { /* */ }
   await sleep(200);
   const r2 = await runAsync(['restore', state, '--by', 'controller']);
-  check('8 A NUMBER IN A PID FILE IS NOT AN IDENTITY: a relay pid file and a probe pid file each name a process that is not of this run. Neither is signalled (both still alive), and the restore says so. The relay under test that the pid file no longer names is NOT stopped on a guess, and because it is still running the restore FAILS. With that process gone the next restore verifies',
-    spared && res.ok === false && r.code === 1 && res.steps.filter((x) => x.includes('NOT signalled')).length === 2 && strayAlive && res.steps.some((x) => x.includes('still running')) && r2.code === 0 && asRecorded(),
-    JSON.stringify({ spared, ok: res.ok, strayAlive, steps: res.steps, r2: r2.code }));
-  for (const b of [bystander.pid, bystander2.pid]) { try { process.kill(b, 'SIGKILL'); } catch { /* */ } }
+  const pids = NAMES.map((n) => pidOf(pf(n)));
+  check('8b AN UNRELATED RELAY IN THE SAME DIRECTORY (Aster 79a3dc45): a process running the relay entry point from the build-under-test directory, which this run never registered, is named by a slot\'s pid file. Directory and command match; the manifest does not. It is NOT signalled. The slot\'s real relay under test is stopped by its manifest identity. Because a relay of the build under test is still running, the restore FAILS and says so. A process cannot be registered as two slots. With the stranger gone the next restore verifies: six different processes, one per slot, none of the build under test',
+    reg.code === 1 && strangerAlive && !alive(mine) && r.code === 1 && res.ok === false && res.steps.some((x2) => x2.includes('NOT signalled')) && res.steps.some((x2) => x2.includes('still running')) && r2.code === 0 && asRecorded() && new Set(pids).size === 6 && count('build-under-test') === 0 && allIn('build-under-test').length === 0,
+    JSON.stringify({ reg: reg.code, strangerAlive, mineAlive: alive(mine), r: r.code, steps: res.steps, r2: r2.code }));
 }
 { // 9 a result belongs to one record
   const before = JSON.parse(readFileSync(join(state, 'result.json'), 'utf8'));           // a VERIFIED result of the first record

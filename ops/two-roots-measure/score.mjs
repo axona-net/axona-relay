@@ -30,9 +30,29 @@ export function parseRelayLine(line, relay, stampOffsetMin = 0) {
 }
 export const parseRelayLog = (text, relay, off = 0) => text.split('\n').map((l) => parseRelayLine(l, relay, off)).filter(Boolean);
 
+/** Observation-log rows (fault-switch.mjs installObservationLog) -> the same shape, with ms times LABELLED as observation times. */
+export function parseObsLog(text, relay) {
+  const out = [];
+  for (const l of text.split('\n')) { if (!l.trim()) continue; let r; try { r = JSON.parse(l); } catch { continue; } if (!Number.isFinite(r?.obsAt) || typeof r.ev !== 'string') continue; out.push({ t: r.obsAt, ev: r.ev.replace(/^pubsub:/, ''), ctx: r.ctx ?? {}, relay, obs: true }); }
+  return out;
+}
+/**
+ * Is an interval above a threshold? When the interval's resolution spans the
+ * threshold the answer is INCONCLUSIVE, and it is reported as that.
+ */
+export function judge(interval, thresholdMs) {
+  if (!interval) return { verdict: 'not-measured', thresholdMs };
+  const lo = interval.ms - interval.resMs, hi = interval.ms + interval.resMs;
+  return { verdict: lo > thresholdMs ? 'above' : (hi < thresholdMs ? 'below' : 'inconclusive'), ms: interval.ms, resMs: interval.resMs, thresholdMs, timeKind: interval.timeKind ?? null };
+}
+
 const STEPS = ['merge-offer', 'merge-pull-start', 'merge-bound', 'merge-frame', 'merge-frame-applied', 'merge-step5', 'merge-complete', 'merge-closed'];
+// A row's time: the kernel's own ms time when the row carries one; else the observation time (ms) when the row came from the
+// observation log; else the relay log's whole-second stamp.
 const at = (r) => (Number.isFinite(r.ctx?.at) ? r.ctx.at : r.t);
-const res = (r) => (Number.isFinite(r.ctx?.at) ? 1 : 1000);
+const res = (r) => (Number.isFinite(r.ctx?.at) || r.obs ? 1 : 1000);
+const kind = (r) => (Number.isFinite(r.ctx?.at) ? 'kernel' : (r.obs ? 'observation' : 'log-stamp'));
+const worst = (a, b) => (['log-stamp', 'observation', 'kernel'].find((k) => kind(a) === k || kind(b) === k));
 
 /** Every round seen in `rows`, in order of first appearance. */
 export function scoreRounds(rows) {
@@ -46,13 +66,17 @@ export function scoreRounds(rows) {
   }
   const out = [];
   for (const R of by.values()) {
-    const rs = R.rows.slice().sort((a, b) => at(a) - at(b));
+    // ONE SOURCE PER RELAY. A relay's rows may arrive from its log AND its observation log. Rows are
+    // never matched by content (two frames of one round can carry identical fields): where a relay has
+    // observation rows for this round, its log-stamp rows for the round are set aside whole.
+    const hasObs = new Set(R.rows.filter((r) => r.obs).map((r) => r.relay));
+    const rs = R.rows.filter((r) => r.obs || !hasObs.has(r.relay)).sort((a, b) => at(a) - at(b));
     const of = (ev) => rs.filter((r) => r.ev === ev);
     const first = (ev) => of(ev)[0] ?? null;
     const sent = of('merge-frame'), applied = of('merge-frame-applied');
     const bound = first('merge-bound'), step5 = first('merge-step5'), complete = first('merge-complete');
-    const gap = (a, b) => (a && b ? { ms: at(b) - at(a), resMs: Math.max(res(a), res(b)) } : null);
-    const maxGap = (list) => { let g = null; for (let i = 1; i < list.length; i++) { const d = at(list[i]) - at(list[i - 1]); if (!g || d > g.ms) g = { ms: d, resMs: Math.max(res(list[i]), res(list[i - 1])), afterFrame: i }; } return g; };
+    const gap = (a, b) => (a && b ? { ms: at(b) - at(a), resMs: Math.max(res(a), res(b)), timeKind: worst(a, b) } : null);
+    const maxGap = (list) => { let g = null; for (let i = 1; i < list.length; i++) { const d = at(list[i]) - at(list[i - 1]); if (!g || d > g.ms) g = { ms: d, resMs: Math.max(res(list[i]), res(list[i - 1])), timeKind: worst(list[i], list[i - 1]), afterFrame: i }; } return g; };
     const abort = first('merge-abort'), pullStalled = first('merge-pull-stalled'), offerTimeout = first('merge-offer-timeout');
     let end = 'open';
     if (complete || (step5 && first('merge-closed'))) end = 'complete';
@@ -124,7 +148,8 @@ export function rootIntervals(rows, topic, { from, to, initialRoots = null } = {
 export function faultSummary(faultRows) {
   const by = {};
   for (const r of faultRows) {
-    const k = `${r.to}|${r.type}`; by[k] = by[k] || { to: r.to, type: r.type, decided: 0, passed: 0, dropped: 0, delayed: 0, released: 0, discarded: 0, dropWhy: {}, waits: [] };
+    const k = `${r.to}|${r.type}${r.sync ? '|sync' : ''}`;   // ordinary sync rows (the paired control) are never mixed with hand-over frames
+    by[k] = by[k] || { to: r.to, type: r.type, sync: r.sync === true, decided: 0, passed: 0, dropped: 0, delayed: 0, released: 0, discarded: 0, dropWhy: {}, waits: [] };
     const b = by[k];
     if (r.action === 'pass') { b.decided++; b.passed++; }
     else if (r.action === 'drop') { b.decided++; b.dropped++; b.dropWhy[r.why] = (b.dropWhy[r.why] || 0) + 1; }

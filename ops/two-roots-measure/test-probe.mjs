@@ -4,7 +4,7 @@
 // Run: node ops/two-roots-measure/test-probe.mjs /abs/path/to/kernel-worktree
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { runPublisher, runReader, reconcile, serviceCheck } from './probe-lib.mjs';
+import { runPublisher, runReader, reconcile, serviceCheck, scoreEmptyPhase } from './probe-lib.mjs';
 
 const K = process.argv[2];
 if (!K) { console.error('usage: test-probe.mjs <kernel worktree>'); process.exit(2); }
@@ -72,6 +72,31 @@ const topic = (n) => ({ region: 'useast', owner: null, name: 'two-roots-probe/' 
     r1.messages[3].outcome === 'id-mismatch' && r1.clean === false && r1.messages[3].witnessId === 'f'.repeat(64) && r1.messages[3].freshId === pub.rows[3].msgId
     && r2.messages[4].outcome === 'id-missing' && r2.clean === false && r3.messages[5].outcome === 'id-ambiguous' && r3.clean === false && r4.messages[6].outcome === 'id-missing' && r4.clean === false,
     JSON.stringify([r1.messages[3].outcome, r2.messages[4].outcome, r3.messages[5].outcome, r4.messages[6].outcome]));
+}
+{ // 1d scoring cases on synthetic inputs (Aster 79a3dc45). No claim that the network delivered any of these.
+  const id = (c) => c.repeat(64);
+  const row = (k, mid, echoes = 1) => ({ key: `z:${k}`, k, sendAt: 1, sentAt: 2, sendError: null, confirmedAt: 3, msgId: mid, msgIds: new Set([mid]), echoes });
+  const rd = (pairs) => ({ counts: new Map(pairs.map(([k, n]) => [`z:${k}`, n])), ids: new Map(pairs.map(([k, , mid]) => [`z:${k}`, mid])), idsAll: new Map(pairs.map(([k, , mid]) => [`z:${k}`, new Set([mid])])) });
+  const nothing = reconcile({ rows: [] }, rd([]), new Set());
+  const twoEchoes = reconcile({ rows: [row(0, id('a'), 2)] }, rd([[0, 1, id('a')]]), new Set([id('a')]));
+  const reused = reconcile({ rows: [row(0, id('a')), row(1, id('a'))] }, rd([[0, 1, id('a')], [1, 1, id('a')]]), new Set([id('a')]));
+  const short = reconcile({ rows: [row(0, id('a'))] }, rd([[0, 1, id('a')]]), new Set([id('a')]), { expectedKeys: ['z:0', 'z:1'] });
+  const extra = reconcile({ rows: [row(0, id('a')), row(1, id('b'))] }, rd([[0, 1, id('a')], [1, 1, id('b')]]), new Set([id('a'), id('b')]), { expectedKeys: ['z:0'] });
+  const good = reconcile({ rows: [row(0, id('a')), row(1, id('b'))] }, rd([[0, 1, id('a')], [1, 1, id('b')]]), new Set([id('a'), id('b')]), { expectedKeys: ['z:0', 'z:1'] });
+  const unread = reconcile({ rows: [row(0, id('a'))] }, rd([[0, 1, id('a')]]), null, { expectedKeys: ['z:0'] });
+  check('1d SCORING CASES (synthetic): ZERO expected messages with an empty root is neither clean nor full, and its storage is nothing-to-check; TWO live echoes of one id with one replay is duplicated-live; ONE id under two indices is id-reused on both; a key the controller expected and the publisher never attempted is not-attempted and coverage is incomplete; a key written OUTSIDE the expected set is a stray. Each is not clean. The complete case (two expected, two written, one echo and one replay each, two different ids, both at the root) is clean AND full; the same with storage not read is clean and NOT full',
+    nothing.clean === false && nothing.full === false && nothing.storage === 'nothing-to-check' && nothing.coverage.complete === false
+    && twoEchoes.messages[0].outcome === 'duplicated-live' && twoEchoes.clean === false
+    && reused.messages.every((m) => m.outcome === 'id-reused') && reused.clean === false
+    && short.messages[1].outcome === 'not-attempted' && short.coverage.complete === false && short.clean === false
+    && extra.strays === 1 && extra.clean === false
+    && good.clean === true && good.full === true && good.coverage.complete === true && unread.clean === true && unread.full === false && unread.storage === 'not-read',
+    JSON.stringify({ nothing: [nothing.clean, nothing.storage], twoEchoes: twoEchoes.messages[0].outcome, reused: reused.messages.map((m) => m.outcome), short: short.coverage, extra: extra.strays, good: [good.clean, good.full] }));
+  const e1 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 0, storedAtOldRoot: new Set(), storedAtNewRoot: new Set() });
+  const e2 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 0, storedAtOldRoot: new Set(), storedAtNewRoot: null });
+  const e3 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 1, storedAtOldRoot: new Set([id('p')]), storedAtNewRoot: new Set() });
+  check('1e THE EMPTY HAND-OVER IS SCORED ON ITS OWN: empty only when the publisher sent nothing, no priming message was sent, and BOTH roots were read holding nothing. One root not read is unverified, never empty. A priming message, or a root holding one message, is not-empty',
+    e1.verdict === 'empty' && e2.verdict === 'unverified' && e2.facts.newRootHeldNothing === null && e3.verdict === 'not-empty', JSON.stringify([e1.verdict, e2.verdict, e3.verdict]));
 }
 { // 2 a send that fails, and a send that is never confirmed, are different outcomes
   const desc = topic('faults');

@@ -95,3 +95,33 @@ erasure are counted apart, per direction and frame type.
 
 Relay log stamps are whole seconds. An interval built on a row without a ms time says
 `resMs: 1000`.
+
+## Review round 3 (Aster 79a3dc45), 2026-12-23
+
+- **Reconciliation.** The controller supplies the EXPECTED keys apart from what the
+  publisher reports. Zero expected messages is never clean. Exactly once means one
+  live echo and one replay per key under one id that no other key carries:
+  `duplicated-live`, `id-reused`, `not-attempted` are outcomes. Storage read with
+  nothing delivered is `nothing-to-check`. Only `full` may be reported as storage
+  verified. `scoreEmptyPhase` scores the empty hand-over on its own: `empty` only when
+  the publisher sent nothing, no priming message went out, and both roots were read
+  holding nothing; a fact not read makes it `unverified`. `test-probe.mjs`: 10 checks.
+- **Rollback.** A run MANIFEST binds each slot and each probe to a pid AND its start
+  time (`register <state> <slot> <pid>`, `register-probe <state> <name> <pid>`; the
+  restore records what it starts). A process is signalled only when the manifest
+  names it and the start time still matches. A relay in an allowed directory that the
+  manifest does not name is left alone and fails the restore while it runs. One
+  process cannot be two slots. `test-rollback.mjs`: 11 checks.
+- **Sim.** Check 3 now writes three 16,000-character messages on the departing side,
+  requires two or more applied frames of that round with every gap at least the delay
+  set, and compares the set of message ids at the final root with the union of the two
+  sets read before the path returned. With hand-over frames erased the caches were
+  seen both ways: one root with both messages in some runs, 1 and 1 in others.
+- **Times.** `installObservationLog` (set `TWO_ROOTS_OBS_LOG`) writes one row per
+  hand-over and root event with the ms time this process saw the kernel log it. It is
+  an OBSERVATION time and is labelled so. `judge(interval, threshold)` answers
+  `inconclusive` when the interval's resolution spans the threshold.
+  `test-score.mjs`: 9 checks.
+- **Paired control.** `sync: true` in the control file also shapes the ordinary sync
+  pull and its answer for the named topics. Off by default and ignored without
+  `topics`. `test-fault-switch.mjs`: 13 checks.

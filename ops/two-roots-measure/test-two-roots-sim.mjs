@@ -100,28 +100,36 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
   clearControl();
   const S = await scene('link-cut');
   await unlink(S.A[0], S.B[0]);
-  await pub(S.A[2], S, { side: 'A', k: 1 }); await wait(300);
-  await pub(S.B[2], S, { side: 'B', k: 2 }); await wait(300);
+  // THREE large writes on the side that will hand over, so its export is SEVERAL frames and there are real gaps between them
+  for (let k = 1; k <= 3; k++) { await pub(S.A[2], S, { side: 'A', k, pad: 'x'.repeat(16000) }); await wait(150); }
+  await wait(200);
+  await pub(S.B[2], S, { side: 'B', k: 9 }); await wait(300);
   const two = S.roots(); const aRoot = S.A.find((p) => S.role(p)?.isRoot), bRoot = S.B.find((p) => S.role(p)?.isRoot);
-  check('2 A LINK CUT MAKES TWO ROOTS. With the one link between the groups closed and each end forgetting the other, a write in each group ends at a root in that group: TWO roots stand at once, one per group, each holding its own message. This is the kernel\'s own partition fence. It is a change to CONNECTIONS, which the frame switch does not make',
-    two.length === 2 && !!aRoot && !!bRoot && S.role(aRoot).cache.length === 1 && S.role(bRoot).cache.length === 1, JSON.stringify({ roots: two.length, a: !!aRoot, b: !!bRoot }));
+  check('2 A LINK CUT MAKES TWO ROOTS. With the one link between the groups closed and each end forgetting the other, a write in each group ends at a root in that group: TWO roots stand at once, one per group, each holding its own messages (three and one). This is the kernel\'s own partition fence. It is a change to CONNECTIONS, which the frame switch does not make',
+    two.length === 2 && !!aRoot && !!bRoot && S.role(aRoot).cache.length === 3 && S.role(bRoot).cache.length === 1, JSON.stringify({ roots: two.length, a: aRoot && S.role(aRoot).cache.length, b: bRoot && S.role(bRoot).cache.length }));
   if (aRoot && bRoot) {
     // the path returns, DEGRADED: 200 ms on every hand-over frame between the two roots, this topic only
     setControl({ enabled: true, seed: 1, peers: [aRoot.hex, bRoot.hex], types: null, dropPct: 0, delayMs: 200, topics: [S.tHex.slice(0, 12)] });
+    const idsA = new Set(S.role(aRoot).cacheIds), idsB = new Set(S.role(bRoot).cacheIds), unionIds = new Set([...idsA, ...idsB]);   // the message ids each root holds BEFORE the path returns
     const n0 = sw.rows().length, t0 = Date.now();
     await link(S.A[0], S.B[0]);
     const lr = S.role(aRoot); lr.formedAt = Date.now() - ROOT_VERIFY_FIRST_MS - 1; lr.lastVerify = 0;
-    aRoot.am._verifyRoots(Date.now());                               // the farther root's own periodic check, run now
+    aRoot.am._verifyRoots(Date.now());                               // the farther root's own periodic check, run now (the sim does not wait for it)
     const done = await until(() => S.roots().length === 1 && rows(bRoot, 'merge-complete').length >= 1, 15000);
     const ms = Date.now() - t0; await wait(500);
     const fr = sw.rows().slice(n0), decided = fr.filter((r) => r.action === 'delay'), released = fr.filter((r) => r.action === 'release');
     const toA = decided.filter((r) => r.to === aRoot.hex.slice(0, 10)).length, toB = decided.filter((r) => r.to === bRoot.hex.slice(0, 10)).length;
     const waits = released.map((r) => r.delayMs);
-    const applied = rows(bRoot, 'merge-frame-applied').map((l) => l.ctx.sincePrevMs);
+    const theRound = rows(bRoot, 'merge-complete')[0]?.ctx?.corr ?? null;
+    const applied = rows(bRoot, 'merge-frame-applied').filter((l) => l.ctx.corr === theRound && l.ctx.topic === S.tHex.slice(0, 12)).map((l) => l.ctx.sincePrevMs);   // this topic, this round
     const one = S.roots();
-    check('3 RUN 0\'S FOUR THINGS, SHOWN ON THE SIM. (a) two roots stood (check 2). (b) the round\'s frames are seen by the switch in BOTH directions, each row naming its target root and this topic. (c) the delay observed against the delay set: every released frame waited at least 200 ms, and the winner\'s own rows show at least 200 ms between applied frames. (d) nothing was dropped: zero drop rows. The hand-over completes: ONE root, the closest, holding both messages, and it took longer than the frames it needed x 200 ms',
-      done && one.length === 1 && one[0] === S.B[0] && S.role(one[0]).cache.length === 2 && toA >= 1 && toB >= 1 && decided.every((r) => r.topic === S.tHex.slice(0, 12)) && released.length === decided.length && waits.every((w) => w >= 199) && fr.every((r) => r.action !== 'drop') && applied.length >= 1 && applied.slice(1).every((g) => g >= 199) && ms >= 600,
-      JSON.stringify({ done, roots: one.length, closest: one[0] === S.B[0], toA, toB, minWait: Math.min(...waits), types: [...new Set(decided.map((r) => r.type.replace('pubsub:', '')))], applied, ms }));
+    const endIds = one[0] ? new Set(S.role(one[0]).cacheIds) : new Set();
+    const sameSet = endIds.size === unionIds.size && [...unionIds].every((x) => endIds.has(x));
+    const gaps = applied.slice(1);
+    check('3 RUN 0\'S FOUR THINGS, SHOWN ON THE SIM. (a) two roots stood (check 2). (b) the round\'s frames are seen by the switch in BOTH directions, each row naming its target root and this topic. (c) the delay observed against the delay set: every released frame waited at least 200 ms, and the winner applied TWO OR MORE frames of this round with at least 200 ms between each pair (a one-frame round would test no gap, and fails this check). (d) nothing was dropped: zero drop rows. The hand-over completes: ONE root, the closest, and the SET OF MESSAGE IDS it holds is exactly the union of the two sets read at the two roots before the path returned (three and one)',
+      done && one.length === 1 && one[0] === S.B[0] && toA >= 1 && toB >= 1 && decided.every((r) => r.topic === S.tHex.slice(0, 12)) && released.length === decided.length && waits.every((w) => w >= 199) && fr.every((r) => r.action !== 'drop') && applied.length >= 2 && gaps.length >= 1 && gaps.every((g) => g >= 199) && idsA.size === 3 && idsB.size === 1 && unionIds.size === 4 && sameSet && ms >= 600,
+      JSON.stringify({ done, roots: one.length, closest: one[0] === S.B[0], toA, toB, minWait: Math.min(...waits), types: [...new Set(decided.map((r) => r.type.replace('pubsub:', '')))], applied, gaps, ids: [idsA.size, idsB.size, endIds.size], sameSet, ms }));
+    console.log(`     observed: applied-frame intervals ${JSON.stringify(applied)} ms; ids ${idsA.size} + ${idsB.size} -> ${endIds.size}`);
   }
 }
 { // 4. erasure after the path returns: two roots stay, and it is counted
@@ -146,7 +154,7 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
     check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. No message is lost at either. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
       dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aN >= 1 && bN >= 1,
       JSON.stringify({ dropped: dropped.map((r) => r.type), held, aN, bN, union }));
-    console.log(`     observed: messages held ${aN} and ${bN} (${aN + bN > 2 ? 'one CROSSED with every hand-over frame dropped' : 'none crossed'}); split-union-pull rows ${union}`);
+    console.log(`     observed: AUTHORITY not converged (${held} roots); CACHE UNION ${aN + bN > 2 ? 'reached at one root' : 'not reached'} (messages held ${aN} and ${bN}); split-union-pull rows ${union}`);
   }
 }
 sw.stop(); rmSync(dir, { recursive: true, force: true });

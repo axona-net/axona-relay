@@ -20,6 +20,9 @@
 // CONTROL FILE (JSON, re-read when its mtime changes: on every frame, at the
 // moment a delayed frame is due, and every 250 ms). Optional "topics": a list of
 // topic id prefixes (12 hex, as the relay logs them) that limits the switch to them.
+// Optional "sync": true, the PAIRED CONTROL: also shape the ordinary sync pull and its
+// answer (which carry no round id) for the named topics. Off by default; ignored without
+// "topics". Such rows carry sync:true and an empty round id.
 // LOG ROWS: pass, drop, delay (queued), release (sent, with the actual wait),
 // discard (queued, then the control went away).
 //   { "enabled": true, "seed": 1,
@@ -65,7 +68,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     st.mtime = m;
     if (!c || c.enabled !== true) { disable('disabled'); return; }
     if (!st.ctl) st.gen++;
-    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
   };
@@ -78,11 +81,14 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     // or `merge.corr` on the completion subscribe. An ordinary pull-up, replay or
     // subscribe of the same type carries none and is never touched or counted.
     const corr = payload?.corr ?? payload?.merge?.corr ?? null;
-    if (typeof corr !== 'string' || !corr) return send();
+    const isRound = typeof corr === 'string' && !!corr;
+    // THE PAIRED CONTROL, off unless a run asks for it: `sync: true` also shapes the ORDINARY sync pull
+    // and its answer (no round id), and only when `topics` names the topics. Without `topics` it stays off.
+    if (!isRound && !(c.sync && c.topics && (type === 'pubsub:pullup' || type === 'pubsub:replayup'))) return send();
     // SCOPE: when the control names topics, only those topics' rounds.
     if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
-    const base = { at: t, type, to: targetHex.slice(0, 10), corr: corr.slice(0, 8), topic: lc(payload?.topicId ?? '').slice(0, 12) };
+    const base = { at: t, type, to: targetHex.slice(0, 10), corr: isRound ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRound ? {} : { sync: true }) };
     if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
@@ -134,6 +140,32 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   return { install, refresh, start, stop, state: st, counts: () => ({ ...st.counts }), rows: () => st.rows.slice() };
 }
 
+/**
+ * THE OBSERVATION LOG. The relay's own log stamps whole seconds. This writes
+ * one JSONL row per hand-over and root event with the time THIS PROCESS SAW the
+ * kernel log it, in ms: { obsAt, ev, ctx }. `obsAt` is an OBSERVATION time, taken
+ * when the kernel called its logger, on this process's clock. It is not a time
+ * the kernel recorded, and two relays' rows are comparable only as far as one
+ * machine's clock is (the six testnet relays share this Mac's).
+ * It wraps AxonaManager.prototype._log and changes nothing the kernel does:
+ * the original is always called, and a failure to write is swallowed.
+ */
+export const OBSERVED = /^(merge-|root-transition$|root-verify-demote$|split-union-pull$)/;
+export function installObservationLog(ManagerClass, { path, now = () => Date.now(), sink = null } = {}) {
+  const P = ManagerClass.prototype;
+  if (P.__twoRootsObsLog || typeof P._log !== 'function') return () => {};
+  const orig = P._log;
+  P._log = function (level, event, ctx) {
+    if (OBSERVED.test(String(event))) {
+      const row = { obsAt: now(), ev: String(event), ctx };
+      try { if (sink) sink(row); if (path) appendFileSync(path, JSON.stringify(row) + '\n'); } catch { /* evidence only */ }
+    }
+    return orig.call(this, level, event, ctx);
+  };
+  P.__twoRootsObsLog = true;
+  return () => { P._log = orig; delete P.__twoRootsObsLog; };
+}
+
 // PRELOAD USE:  node --import /abs/path/fault-switch.mjs src/index.js
 // Only when TWO_ROOTS_FAULT_CONTROL is set and TWO_ROOTS_FAULT_PRELOAD=1.
 //
@@ -164,7 +196,8 @@ if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD =
         const sw = createFaultSwitch();
         sw.install(mod.AxonaManager); sw.start();
         globalThis.__twoRootsFaultSwitch = sw;
-        status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_FAULT_CONTROL });
+        const obs = process.env.TWO_ROOTS_OBS_LOG ? (installObservationLog(mod.AxonaManager, { path: process.env.TWO_ROOTS_OBS_LOG }), typeof mod.AxonaManager.prototype.__twoRootsObsLog !== 'undefined') : false;
+        status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_FAULT_CONTROL, observationLog: obs });
       }
     }
   } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }
