@@ -142,3 +142,19 @@ release reconnects.
 
 NOT shown: two separate processes; native rediscovery (there is no bridge here to
 hand out a peer list); the routing table, which the caller must clear itself; a relay.
+
+## The link cut under full kernel peers (`test-link-cut-peers.mjs`, 4 checks) — rehearsal step 1b
+
+`node ops/two-roots-measure/test-link-cut-peers.mjs <kernel worktree> <relay checkout with node_modules>`
+
+Two full kernel peers on the kernel's WebRTC transport over real peer connections, one
+process, no bridge, no ICE server. The peers are BOUND BY HAND; the mesh-auth handshake
+is not run.
+
+Shown: one root before the cut; after the cut each kernel removes the other from its own
+routing table without being told; a write at each side makes TWO roots (two messages
+each, union three); after release and an ASSISTED return (this test redials, rebinds and
+runs the root check at once) there is one root holding exactly the union.
+
+NOT shown: two processes; the handshake; native rediscovery or the root check's own
+timing; a relay; more than two peers.
