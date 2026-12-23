@@ -58,3 +58,25 @@ test that fails on the old code.
 Usage of the snapshot changed:
 `rollback.mjs snapshot <state> --test-cwd <dir> --url <health> --cmd <check> name=pidfile` (six of the last).
 Probes must be started with the run id (from `snapshot.json`) as an argument.
+
+## How two roots are made (`test-two-roots-sim.mjs`, 4 checks, sim network only)
+
+`node ops/two-roots-measure/test-two-roots-sim.mjs <kernel worktree>`
+
+Six real peers in two groups of three joined by one link, as the kernel's own
+partition fence builds them.
+
+1. The frame switch alone makes NO second root. With every hand-over frame to every
+   peer dropped, a write from the far group still reaches the one root. A write is
+   not a hand-over frame.
+2. A LINK cut makes two roots: the connection between the groups closed and each end
+   forgetting the other, then a write in each group. The switch does not do this.
+3. With the link back and 200 ms on every hand-over frame between the two roots, the
+   round's frames are seen in both directions, each released after at least 200 ms,
+   none dropped, and one root remains holding both messages.
+4. With the link back and every hand-over frame dropped, two roots stand, and a
+   message can still cross: the verify's subscribe is answered with an ordinary sync
+   pull, which carries no round id. Seen in every run so far; printed, not asserted.
+
+Not shown anywhere: a link cut on a real relay's WebRTC transport. The sim transport
+is not that transport.

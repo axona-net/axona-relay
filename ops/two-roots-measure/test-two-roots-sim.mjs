@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// HOW TWO ROOTS ARE MADE, and what the frame switch can and cannot do about it.
+// Six real peers of the kernel under test on its in-process sim network, in two
+// groups of three joined by one link, as the kernel's own partition fence
+// builds them. NO testnet, no network. Run:
+//   node ops/two-roots-measure/test-two-roots-sim.mjs /abs/path/to/kernel-worktree
+import { mkdtempSync, writeFileSync, rmSync, existsSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createFaultSwitch } from './fault-switch.mjs';
+
+const K = process.argv[2];
+if (!K) { console.error('usage: test-two-roots-sim.mjs <kernel worktree>'); process.exit(2); }
+process.env.CUTOVER = '1';                                           // as the testnet relays run
+const imp = (p) => import(pathToFileURL(join(K, p)).href);
+const { AxonaPeer } = await imp('src/dht/AxonaPeer.js');
+const { AxonaDomain } = await imp('src/dht/AxonaDomain.js');
+const { NeuronNode } = await imp('src/dht/NeuronNode.js');
+const { Synapse } = await imp('src/dht/Synapse.js');
+const { SimNetwork, simTransport } = await imp('src/transport/sim/index.js');
+const { createNodeIdentity, createAuthorIdentity } = await imp('src/identity/index.js');
+const { fromHex, clz264 } = await imp('src/utils/hexid.js');
+const { deriveTopicIdBig } = await imp('src/pubsub/post.js');
+const { ROOT_VERIFY_FIRST_MS } = await imp('src/pubsub/constants.js');
+const { AxonaManager } = await imp('src/pubsub/AxonaManager.js');
+
+let passed = 0, failed = 0;
+const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms = 8000, step = 25) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await wait(step); } return fn(); };
+const dir = mkdtempSync(join(tmpdir(), 'two-roots-sim-'));
+const control = join(dir, 'control.json');
+const sw = createFaultSwitch({ controlPath: control, logPath: null });
+sw.install(AxonaManager);
+let mt = Date.now() / 1000;
+const setControl = (c) => { writeFileSync(control, JSON.stringify(c)); mt += 2; utimesSync(control, mt, mt); sw.refresh(); };
+const clearControl = () => { if (existsSync(control)) rmSync(control); sw.refresh(); };
+
+const net = new SimNetwork(); const domain = new AxonaDomain(); const author = await createAuthorIdentity();
+async function makePeer(i) {
+  const lat = 40 + i * 0.01, lng = -70 + i * 0.01;
+  const id = await createNodeIdentity({ lat, lng });
+  const transport = simTransport({ network: net, identity: id, heartbeatMs: 0 });
+  await transport.start(id.id);
+  const node = new NeuronNode({ id: fromHex(id.id), lat, lng }); node.transport = transport;
+  const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, mergeCapable: true });
+  await peer.start();
+  if (peer._maintainTimer) { clearInterval(peer._maintainTimer); peer._maintainTimer = null; }
+  const am = peer._requireAxonaManager('sim');
+  const logs = []; const orig = am._log.bind(am);
+  am._log = (lvl, ev, ctx) => { logs.push({ ev: String(ev).replace(/^pubsub:/, ''), ctx, at: Date.now() }); return orig(lvl, ev, ctx); };
+  return { hex: id.id, big: fromHex(id.id), node, peer, transport, am, logs };
+}
+const link = async (a, b) => {
+  a.node.synaptome.set(b.big, new Synapse({ peerId: b.big, latencyMs: 5, stratum: clz264(a.big ^ b.big) }));
+  b.node.synaptome.set(a.big, new Synapse({ peerId: a.big, latencyMs: 5, stratum: clz264(b.big ^ a.big) }));
+  await a.transport.openConnection(b.hex); await wait(10);
+};
+// THE LINK CUT, as the kernel's partition fence makes it: each end forgets the other and the connection is closed.
+const unlink = async (a, b) => {
+  a.node.synaptome.delete(b.big); b.node.synaptome.delete(a.big);
+  try { await a.transport.closeConnection(b.hex); } catch { /* */ }
+  try { await b.transport.closeConnection(a.hex); } catch { /* */ }
+  await wait(10);
+};
+const rows = (p, ev) => p.logs.filter((l) => l.ev === ev);
+
+console.log('test-two-roots-sim: how two roots are made, and what the frame switch does to their merge (sim network, no testnet)');
+const raw = []; for (let i = 0; i < 6; i++) raw.push(await makePeer(i));
+async function scene(name) {
+  const desc = { region: 'useast', owner: null, name: `two-roots-probe/${name}-${Date.now().toString(36)}`, write: 'open' };
+  const T = await deriveTopicIdBig(desc);
+  const sorted = [...raw].sort((p, q) => ((p.big ^ T) < (q.big ^ T) ? -1 : 1));
+  const B = sorted.slice(0, 3), A = sorted.slice(3);               // B[0] is the closest to the topic
+  for (const p of raw) for (const q of raw) if (p !== q) { p.node.synaptome.delete(q.big); try { await p.transport.closeConnection(q.hex); } catch { /* */ } }
+  for (const c of [A, B]) { await link(c[0], c[1]); await link(c[1], c[2]); await link(c[0], c[2]); }
+  await link(A[0], B[0]);
+  const role = (p) => p.am.axonRoles.get(T);
+  const roots = () => raw.filter((p) => role(p)?.isRoot);
+  for (const p of raw) p.logs.length = 0;
+  return { desc, T, A, B, role, roots, tHex: T.toString(16).padStart(66, '0') };
+}
+const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
+
+{ // 1. the frame switch alone makes no second root
+  clearControl();
+  const S = await scene('switch-only');
+  await pub(S.B[2], S, { side: 'B', k: 1 }); await wait(300);
+  const first = S.roots();
+  setControl({ enabled: true, seed: 1, peers: raw.map((p) => p.hex), types: null, dropPct: 100, delayMs: 0 });   // EVERY hand-over frame to EVERY peer is dropped
+  const n0 = sw.rows().length;
+  await pub(S.A[2], S, { side: 'A', k: 2 }); await wait(500);
+  const after = S.roots();
+  check('1 THE FRAME SWITCH MAKES NO SECOND ROOT. With every link up and every hand-over frame to every peer dropped, a write from the far group travels to the one root there is: still ONE root, holding both messages. The switch saw no frame at all, because a write is not a hand-over frame. Cutting hand-over frames cannot stand in for "cut the path 60 s"',
+    first.length === 1 && after.length === 1 && after[0] === first[0] && S.role(after[0]).cache.length === 2 && sw.rows().length === n0,
+    JSON.stringify({ first: first.length, after: after.length, cache: after[0] && S.role(after[0]).cache.length, switchRows: sw.rows().length - n0 }));
+}
+{ // 2 and 3. a LINK cut makes two roots; the switch then shapes their merge
+  clearControl();
+  const S = await scene('link-cut');
+  await unlink(S.A[0], S.B[0]);
+  await pub(S.A[2], S, { side: 'A', k: 1 }); await wait(300);
+  await pub(S.B[2], S, { side: 'B', k: 2 }); await wait(300);
+  const two = S.roots(); const aRoot = S.A.find((p) => S.role(p)?.isRoot), bRoot = S.B.find((p) => S.role(p)?.isRoot);
+  check('2 A LINK CUT MAKES TWO ROOTS. With the one link between the groups closed and each end forgetting the other, a write in each group ends at a root in that group: TWO roots stand at once, one per group, each holding its own message. This is the kernel\'s own partition fence. It is a change to CONNECTIONS, which the frame switch does not make',
+    two.length === 2 && !!aRoot && !!bRoot && S.role(aRoot).cache.length === 1 && S.role(bRoot).cache.length === 1, JSON.stringify({ roots: two.length, a: !!aRoot, b: !!bRoot }));
+  if (aRoot && bRoot) {
+    // the path returns, DEGRADED: 200 ms on every hand-over frame between the two roots, this topic only
+    setControl({ enabled: true, seed: 1, peers: [aRoot.hex, bRoot.hex], types: null, dropPct: 0, delayMs: 200, topics: [S.tHex.slice(0, 12)] });
+    const n0 = sw.rows().length, t0 = Date.now();
+    await link(S.A[0], S.B[0]);
+    const lr = S.role(aRoot); lr.formedAt = Date.now() - ROOT_VERIFY_FIRST_MS - 1; lr.lastVerify = 0;
+    aRoot.am._verifyRoots(Date.now());                               // the farther root's own periodic check, run now
+    const done = await until(() => S.roots().length === 1 && rows(bRoot, 'merge-complete').length >= 1, 15000);
+    const ms = Date.now() - t0; await wait(500);
+    const fr = sw.rows().slice(n0), decided = fr.filter((r) => r.action === 'delay'), released = fr.filter((r) => r.action === 'release');
+    const toA = decided.filter((r) => r.to === aRoot.hex.slice(0, 10)).length, toB = decided.filter((r) => r.to === bRoot.hex.slice(0, 10)).length;
+    const waits = released.map((r) => r.delayMs);
+    const applied = rows(bRoot, 'merge-frame-applied').map((l) => l.ctx.sincePrevMs);
+    const one = S.roots();
+    check('3 RUN 0\'S FOUR THINGS, SHOWN ON THE SIM. (a) two roots stood (check 2). (b) the round\'s frames are seen by the switch in BOTH directions, each row naming its target root and this topic. (c) the delay observed against the delay set: every released frame waited at least 200 ms, and the winner\'s own rows show at least 200 ms between applied frames. (d) nothing was dropped: zero drop rows. The hand-over completes: ONE root, the closest, holding both messages, and it took longer than the frames it needed x 200 ms',
+      done && one.length === 1 && one[0] === S.B[0] && S.role(one[0]).cache.length === 2 && toA >= 1 && toB >= 1 && decided.every((r) => r.topic === S.tHex.slice(0, 12)) && released.length === decided.length && waits.every((w) => w >= 199) && fr.every((r) => r.action !== 'drop') && applied.length >= 1 && applied.slice(1).every((g) => g >= 199) && ms >= 600,
+      JSON.stringify({ done, roots: one.length, closest: one[0] === S.B[0], toA, toB, minWait: Math.min(...waits), types: [...new Set(decided.map((r) => r.type.replace('pubsub:', '')))], applied, ms }));
+  }
+}
+{ // 4. erasure after the path returns: two roots stay, and it is counted
+  clearControl();
+  const S = await scene('erasure');
+  await unlink(S.A[0], S.B[0]);
+  await pub(S.A[2], S, { side: 'A', k: 1 }); await wait(300);
+  await pub(S.B[2], S, { side: 'B', k: 2 }); await wait(300);
+  const aRoot = S.A.find((p) => S.role(p)?.isRoot), bRoot = S.B.find((p) => S.role(p)?.isRoot);
+  if (!aRoot || !bRoot) check('4 (two roots did not form)', false);
+  else {
+    setControl({ enabled: true, seed: 1, peers: [aRoot.hex, bRoot.hex], types: null, dropPct: 100, delayMs: 0, topics: [S.tHex.slice(0, 12)] });
+    const n0 = sw.rows().length;
+    await link(S.A[0], S.B[0]);
+    const lr = S.role(aRoot); lr.formedAt = Date.now() - ROOT_VERIFY_FIRST_MS - 1; lr.lastVerify = 0;
+    aRoot.am._verifyRoots(Date.now()); await wait(800);
+    const dropped = sw.rows().slice(n0).filter((r) => r.action === 'drop');
+    const held = S.roots().length;
+    clearControl();
+    const union = [...aRoot.logs, ...bRoot.logs].filter((l) => l.ev === 'split-union-pull').length;
+    const aN = S.role(aRoot).cache.length, bN = S.role(bRoot).cache.length;
+    check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. No message is lost at either. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
+      dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aN >= 1 && bN >= 1,
+      JSON.stringify({ dropped: dropped.map((r) => r.type), held, aN, bN, union }));
+    console.log(`     observed: messages held ${aN} and ${bN} (${aN + bN > 2 ? 'one CROSSED with every hand-over frame dropped' : 'none crossed'}); split-union-pull rows ${union}`);
+  }
+}
+sw.stop(); rmSync(dir, { recursive: true, force: true });
+for (const p of raw) { try { await p.peer.stop(); } catch { /* */ } }
+console.log(`\ntest-two-roots-sim: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
