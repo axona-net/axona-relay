@@ -125,3 +125,20 @@ Relay log stamps are whole seconds. An interval built on a row without a ms time
 - **Paired control.** `sync: true` in the control file also shapes the ordinary sync
   pull and its answer for the named topics. Off by default and ignored without
   `topics`. `test-fault-switch.mjs`: 13 checks.
+
+## The link cut (`link-cut.mjs`, `test-link-cut.mjs` 4 checks) — rehearsal step 1
+
+`node ops/two-roots-measure/test-link-cut.mjs <kernel worktree> <relay checkout with node_modules>`
+
+Two kernel mesh managers on REAL peer connections (node-datachannel), in one process,
+signalled by direct calls. No bridge. The built-in STUN list is emptied for the test,
+so nothing outside the machine is asked anything. While a peer is cut the manager
+closes its channel to it, does not dial it, drops its signals unread and sends it
+none. Release stops all four and dials nothing.
+
+Shown: baseline connection and a frame each way; the cut at both ends; redial refused
+while it holds, also with one end released and dialling; an ASSISTED redial after
+release reconnects.
+
+NOT shown: two separate processes; native rediscovery (there is no bridge here to
+hand out a peer list); the routing table, which the caller must clear itself; a relay.
