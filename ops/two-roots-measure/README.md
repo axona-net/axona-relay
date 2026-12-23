@@ -80,3 +80,18 @@ partition fence builds them.
 
 Not shown anywhere: a link cut on a real relay's WebRTC transport. The sim transport
 is not that transport.
+
+## The scorer (`score.mjs`, `test-score.mjs` 7 checks)
+
+`node ops/two-roots-measure/test-score.mjs <kernel worktree>`
+
+Pure functions over relay log lines and fault-switch rows. Each round (topic and round
+id) is counted once, whichever relay logged it. Completed rounds and rounds the stall
+clock ended are reported side by side; the largest gaps come from completed rounds
+only, and a stalled round carries the two sweeps around its end. Zero-root and
+several-root intervals come from `root-transition` rows and need the census of who
+was root at the start; without it nothing is claimed before the first row. Delay and
+erasure are counted apart, per direction and frame type.
+
+Relay log stamps are whole seconds. An interval built on a row without a ms time says
+`resMs: 1000`.
