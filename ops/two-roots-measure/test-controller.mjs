@@ -11,7 +11,7 @@ const goodRecord = { runId: 'r'.repeat(24), relays: RELAYS.map((n) => ({ name: n
 const goodPre = () => preflight({ relays: RELAYS, statusOf: () => ({ installed: true, observationLog: true }), record: goodRecord, watchdog: { runId: goodRecord.runId, pid: 7 }, alive: (p) => p === 7 });
 
 // a fake world: a clock, a link, and roots that follow simple rules
-function world({ healAfterMs = 3000, splits = true, breakAt = null, stopAt = null, assisted = false } = {}) {
+function world({ healAfterMs = 3000, splits = true, breakAt = null, stopAt = null, assisted = false, rebinds = null } = {}) {
   const w = { t: 0, calls: [], cut: false, releasedAt: null, control: null, wrote: false };
   const now = () => w.t; const sleep = async (ms) => { w.t += ms; };
   const d = {
@@ -27,11 +27,12 @@ function world({ healAfterMs = 3000, splits = true, breakAt = null, stopAt = nul
     rows: async () => [{ t: 1, ev: 'merge-offer', ctx: { topic: 'aaaaaaaaaaaa', corr: 'c1c1c1c1' }, relay: 'b1-1' }, { t: 2, ev: 'merge-step5', ctx: { topic: 'aaaaaaaaaaaa', corr: 'c1c1c1c1' }, relay: 'b1-1' }, { t: 3, ev: 'merge-complete', ctx: { topic: 'aaaaaaaaaaaa', corr: 'c1c1c1c1' }, relay: 'b2-1' }, { t: 3, ev: 'merge-offer', ctx: { topic: 'other0000000', corr: 'zzzzzzzz' }, relay: 'b1-1' }],
     faultRows: async () => [{ action: 'pass', why: 'sync-trace', type: 'pubsub:replicate', to: 'bbbbbbbbbb', topic: 'aaaaaaaaaaaa', sync: true, replicate: true }, { action: 'drop', why: 'loss', type: 'pubsub:replayup', to: 'bbbbbbbbbb', topic: 'aaaaaaaaaaaa' }, { action: 'drop', why: 'loss', type: 'pubsub:replayup', to: 'bbbbbbbbbb', topic: 'other0000000' }],
     reconcile: async (run, expected) => { w.expected = expected; return { clean: true, full: false, storage: 'not-read' }; },
+    ...(rebinds === null ? {} : { rebindsInHold: async () => rebinds }),
     stopCheck: async () => (stopAt !== null && w.t >= stopAt ? 'a testnet relay process exited' : null),
   };
   return { w, d, now, sleep };
 }
-const RUN = { id: '1', kind: 'baseline', fault: { dropPct: 0, delayMs: 0 }, cutMs: 60_000, budgetMs: 120_000, cleanMs: 5_000, checkMs: 5000, pollMs: 500 };
+const RUN = { id: '1', kind: 'baseline', fault: { dropPct: 0, delayMs: 0 }, cutMs: 60_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, checkMs: 5000, pollMs: 500 };
 console.log('test-controller: the order of a run and every way it ends (fake drivers, fake clock)');
 
 { // 1 preflight
@@ -47,9 +48,9 @@ console.log('test-controller: the order of a run and every way it ends (fake dri
 { // 2 the ordinary run
   const { w, d, now, sleep } = world({ healAfterMs: 3000 });
   const r = await runOne(RUN, d, { now, sleep });
-  check('2 A RUN IN ORDER: control written (this topic only, sync trace on), preload, LINK cut held its full 60 s with separation checked, a write on each side, TWO roots read, release, one root, control removed, a clean interval, then scoring. The expected keys given to the reconciliation are the preloaded ones plus the two writes. The time to one root is 3 000 ms. Only this topic\'s rounds and frames are counted: one completed round, one erased frame, one replica frame',
+  check('2 A RUN IN ORDER: control written (this topic only, sync trace on), preload, LINK cut held its full 60 s with separation checked, a write on each side, TWO roots read, release, one root, 2 s SETTLED UNDER THE FAULT, control removed, a clean interval, then scoring. The expected keys given to the reconciliation are the preloaded ones plus the two writes. The time to one root is 3 000 ms. Only this topic\'s rounds and frames are counted: one completed round, one erased frame, one replica frame',
     r.outcome === 'converged' && w.calls.join(' ') === 'setControl preload linkCut writeEachSide linkRelease clearControl' && r.rootsUnderCut === 2 && r.toOneRootMs === 3000 && r.timedOut === false && r.assisted === false
-    && w.expected.join() === 'r:0,r:1,r:A,r:B' && r.rounds.length === 1 && r.summary.completed === 1 && r.fault.erasure.frames === 1 && r.replicaFrames === 1 && r.steps.find((s) => s.name === 'cut held').ms === 60000 && r.steps.some((s) => s.name === 'clean interval' && s.ms === 5000),
+    && w.expected.join() === 'r:0,r:1,r:A,r:B' && r.rounds.length === 1 && r.summary.completed === 1 && r.fault.erasure.frames === 1 && r.replicaFrames === 1 && r.steps.find((s) => s.name === 'cut held').ms === 60000 && r.steps.some((s) => s.name === 'clean interval' && s.ms === 5000) && r.steps.findIndex((s) => s.name === 'settled under the fault') === r.steps.findIndex((s) => s.name === 'control removed') - 1 && r.steps.find((s) => s.name === 'settled under the fault').ms === 2000,
     JSON.stringify({ outcome: r.outcome, calls: w.calls, ms: r.toOneRootMs, rounds: r.rounds.length, fault: r.fault?.erasure, replica: r.replicaFrames, steps: r.steps.map((s) => s.name) }));
 }
 { // 3 a timeout is a result
@@ -81,9 +82,17 @@ console.log('test-controller: the order of a run and every way it ends (fake dri
   const gate = await runSheet({ runs: [{ ...RUN, id: '0', gate: true }, { ...RUN, id: '1' }], wallBudgetMs: 1e9 }, g.d, { now: g.now, sleep: g.sleep, pre: goodPre() });
   const b = world({});
   const budget = await runSheet({ runs: [RUN, { ...RUN, id: '2' }, { ...RUN, id: '3' }], wallBudgetMs: 300_000 }, b.d, { now: b.now, sleep: b.sleep, pre: goodPre() });
-  check('7 RUN 0 IS A GATE, AND THE BUDGET IS KEPT: when the check run does not converge (here no split formed) nothing after it runs. And a run is not started when its worst case (cut + budget + clean interval, 185 s) would pass the wall budget: each run here takes 68 s, so with 300 s the third would start at 136 s and could end at 321 s: two runs are made and the third is listed as not run',
+  check('7 RUN 0 IS A GATE, AND THE BUDGET IS KEPT: when the check run does not converge (here no split formed) nothing after it runs. And a run is not started when its worst case (cut + budget + settle + clean interval, 187 s) would pass the wall budget: each run here takes 70 s, so with 300 s the third would start at 140 s and could end at 327 s: two runs are made and the third is listed as not run',
     gate.ended === 'gate' && gate.runs.length === 1 && gate.notRun.join() === '1' && budget.ended === 'budget' && budget.runs.length === 2 && budget.notRun.join() === '3' && budget.runs.every((r) => r.outcome === 'converged'),
     JSON.stringify({ gate: [gate.ended, gate.notRun], budget: [budget.ended, budget.runs.length, budget.notRun] }));
+}
+{ // 8 a re-bind inside the hold
+  const a = world({ rebinds: 1 }); const ra = await runOne(RUN, a.d, { now: a.now, sleep: a.sleep });
+  const b = world({ rebinds: 0 }); const rb = await runOne(RUN, b.d, { now: b.now, sleep: b.sleep });
+  const c = world({ rebinds: 2 }); const sheet = await runSheet({ runs: [RUN, { ...RUN, id: '2' }], wallBudgetMs: 1e9 }, c.d, { now: c.now, sleep: c.sleep, pre: goodPre() });
+  check('8 A RE-BIND INSIDE THE HOLD MAKES THE RUN SUSPECT: when a cut node came back under a new handle during the hold (one via-bind row), the run ends as separation-suspect after the full hold: the link is released, NO write is made, nothing is scored, the control is removed. With zero such rows the run goes on to converge. A suspect run does not end the sheet: the next run is still made',
+    ra.outcome === 'separation-suspect' && ra.rebinds === 1 && !a.w.calls.includes('writeEachSide') && a.w.calls.includes('linkRelease') && !ra.rounds && a.w.control === null && ra.steps.some((s) => s.name === 'cut held') && rb.outcome === 'converged' && sheet.runs.length === 2 && sheet.runs.every((r) => r.outcome === 'separation-suspect') && sheet.ended === 'complete',
+    JSON.stringify({ a: [ra.outcome, ra.rebinds, a.w.calls], b: rb.outcome, sheet: [sheet.ended, sheet.runs.map((r) => r.outcome)] }));
 }
 console.log(`\ntest-controller: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

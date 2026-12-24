@@ -307,3 +307,20 @@ Both read only. Every probe of the outside world is handed in.
 
 NOT built: the glue that points these at real relay files and real probes, and the
 publisher, reader and root-census drivers for testnet. Nothing here has touched testnet.
+
+## Controller: two corrections found by its own sim test (2026-12-24)
+
+1. **One root is not the end of the round.** The controller removed the control the
+   moment one root was read. Removing it discards frames the switch still holds, and on
+   a loaded machine the round's last delayed frames were among them: `test-controller-sim`
+   check 3 went red four times in a row (one root, round not complete). The fault now
+   stays on for `settleMs` after one root; frames discarded at removal are counted
+   (`discardedAtRemoval`), and rounds are split into `completedUnderFault` and
+   `completedAfterFault` by the time the control was removed.
+2. **A re-bind inside the hold makes the run `separation-suspect`.** The transport hands
+   frames from a channel with no node binding to their handlers (kernel
+   `transport/web/webrtc.js`, `_onMessage`). If the driver reports any link-cut row with
+   `via: bind` inside the cut hold, the run is released, nothing is written, nothing is
+   scored, and the sheet goes on.
+
+`test-controller.mjs` is 8 checks; `test-controller-sim.mjs` 4, three times after the fix.

@@ -11,6 +11,8 @@
 //   2 preload: the expected keys are fixed HERE, before anything is cut
 //   3 LINK CUT (connections, not frames), held for cutMs; separation is
 //     checked through the hold and a broken separation ends the run
+//     and a cut node that re-bound under a new handle inside the hold makes
+//     the run separation-suspect: released, nothing written, nothing scored
 //   4 one write on each side; TWO roots must be read, or the run is no-split
 //   5 release. Whether the driver then helped the link back is recorded as
 //     `assisted`: an assisted return is never reported as the fleet's own
@@ -71,6 +73,10 @@ export async function runOne(run, d, { now = () => Date.now(), sleep = (ms) => n
     if (hold.stopped) return end('stopped', { stop: hold.stopped });
     if (hold.ok) return end('separation-broken', { afterMs: hold.ms });  // the two sides met while the cut was meant to hold
     step('cut held', { ms: hold.ms });
+    // A cut node that came back under a NEW handle had an open channel until its bind (link-cut-control rows, via: bind).
+    // The transport hands frames from an unbound channel to their handlers, so the separation of this run is not shown.
+    const rebinds = d.rebindsInHold ? await d.rebindsInHold(run) : 0;
+    if (rebinds > 0) { await d.linkRelease(run); return end('separation-suspect', { rebinds }); }
     const wrote = await d.writeEachSide(run);                           // { keys } added to the expected set
     const expected = [...pre.expectedKeys, ...((wrote && wrote.keys) || [])];
     const two = await d.roots();
@@ -81,11 +87,17 @@ export async function runOne(run, d, { now = () => Date.now(), sleep = (ms) => n
     const one = await waitUntil(async () => (await d.roots()).length === 1, run.budgetMs, { sleep, now, stepMs: run.pollMs ?? 250, stop });
     if (one.stopped) return end('stopped', { stop: one.stopped });
     rep.toOneRootMs = one.ok ? one.ms : null; rep.timedOut = !one.ok; step(one.ok ? 'one root' : 'TIMEOUT waiting for one root', { ms: one.ms });
-    await d.clearControl(); controlOn = false; step('control removed');
+    // ONE ROOT IS NOT THE END OF THE ROUND. Removing the control discards frames the switch still holds, so the fault
+    // stays on through settleMs; any frame discarded at removal is counted and reported.
+    if (one.ok && run.settleMs) { const st = await waitUntil(async () => false, run.settleMs, { sleep, now, stepMs: Math.min(500, run.settleMs), stop }); if (st.stopped) return end('stopped', { stop: st.stopped }); step('settled under the fault', { ms: st.ms }); }
+    await d.clearControl(); controlOn = false; rep.controlRemovedAt = now(); step('control removed');
     if (run.cleanMs) { const c = await waitUntil(async () => false, run.cleanMs, { sleep, now, stepMs: Math.min(1000, run.cleanMs), stop }); if (c.stopped) return end('stopped', { stop: c.stopped }); step('clean interval', { ms: c.ms }); }
     const rows = await d.rows(run), fault = await d.faultRows(run);
     const rounds = scoreRounds(rows).filter((r) => r.topic === topic.prefix);
     rep.rounds = rounds; rep.summary = summarize(rounds); rep.fault = faultSummary(fault.filter((r) => r.topic === topic.prefix));
+    rep.discardedAtRemoval = rep.fault.delay.discarded;                // > 0: the fault was ended with frames in flight
+    const late = new Set(rows.filter((r) => r.ctx?.topic === topic.prefix && r.ev === 'merge-complete' && r.t >= rep.controlRemovedAt).map((r) => r.ctx.corr));
+    rep.completedAfterFault = late.size; rep.completedUnderFault = rounds.filter((r) => r.end === 'complete' && !late.has(r.corr)).length;
     rep.replicaFrames = fault.filter((r) => r.topic === topic.prefix && r.replicate === true).length;
     rep.syncFrames = fault.filter((r) => r.topic === topic.prefix && r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
@@ -99,7 +111,7 @@ export async function runSheet(sheet, d, { now = () => Date.now(), sleep, pre } 
   const out = { startedAt: now(), runs: [], ended: null };
   if (!pre || pre.ok !== true) { out.ended = 'refused'; out.problems = pre?.problems ?? ['no preflight']; return out; }
   for (const run of sheet.runs) {
-    if (now() - out.startedAt + (run.cutMs + run.budgetMs + (run.cleanMs || 0)) > sheet.wallBudgetMs) { out.ended = 'budget'; out.notRun = sheet.runs.slice(out.runs.length).map((r) => r.id); break; }
+    if (now() - out.startedAt + (run.cutMs + run.budgetMs + (run.settleMs || 0) + (run.cleanMs || 0)) > sheet.wallBudgetMs) { out.ended = 'budget'; out.notRun = sheet.runs.slice(out.runs.length).map((r) => r.id); break; }
     const r = await runOne(run, d, { now, sleep });
     out.runs.push(r);
     if (r.outcome === 'stopped' || r.outcome === 'error' || r.outcome === 'separation-broken') { out.ended = r.outcome; out.stop = r.stop ?? r.error ?? null; out.notRun = sheet.runs.slice(out.runs.length).map((x) => x.id); break; }
