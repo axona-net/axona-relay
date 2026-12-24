@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Local validation of testnet-drivers.mjs on fixture text and fake probes. No file outside
 // this test, no process, no network.   node ops/two-roots-measure/test-testnet-drivers.mjs
-import { readRunRows, makeStopCheck, betweenRunsCheck } from './testnet-drivers.mjs';
+import { readRunRows, makeStopCheck, betweenRunsCheck, countRebindsInHold } from './testnet-drivers.mjs';
 import { scoreRounds, summarize, faultSummary } from './score.mjs';
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
@@ -64,6 +64,11 @@ const mk = (w) => makeStopCheck({ manifest: [{ slot: 'b1-1', pid: 11, startedAt:
   const p0 = await betweenRunsCheck({ ping: () => ({ sent: 10, received: 10 }) }), p1 = await betweenRunsCheck({ ping: () => ({ sent: 10, received: 9 }) }), p2 = await betweenRunsCheck({ ping: () => { throw new Error('no route'); } }), p3 = await betweenRunsCheck({ ping: () => ({ sent: 0, received: 0 }) });
   check('8 THE REST OF THE SHEET\'S STOPS: a probe topic with no root for over 5 minutes; 60 minutes of sheet; David\'s stop, which is reported first even when something else is also wrong. Between runs, ten of ten pings to the gateway passes, ONE lost ping stops, and a ping that cannot run or sends nothing is a stop',
     zero === 'a probe topic has had no root for 301 s' && sheet === '60 minutes of sheet have passed' && user === 'David said stop' && p0 === null && p1 === 'this Mac lost 1 of 10 pings to its own gateway' && p2 === 'the gateway ping could not be run (no route)' && p3 === 'the gateway ping sent nothing', JSON.stringify({ zero, sheet, user, p0, p1, p2, p3 }));
+}
+{
+  const rows = [{ at: 100, action: 'cut', via: 'poll' }, { at: 5000, action: 'cut', via: 'bind', relay: 'b1-1' }, { at: 5001, action: 'cut', via: 'bind', relay: 'b2-1' }, { at: 70_000, action: 'cut', via: 'bind' }, { at: 6000, action: 'door', what: 'dial-refused', via: 'bind' }, { action: 'cut', via: 'bind' }];
+  check('9 RE-BINDS INSIDE THE HOLD ARE COUNTED, AND ONLY THOSE: of six link-cut rows, the two cuts made at a bind inside the 60 s hold count. The cut made by the poll, the bind after the hold, a door row and a row with no time do not',
+    countRebindsInHold(rows, 0, 60_000) === 2 && countRebindsInHold(rows, 0, 4000) === 0 && countRebindsInHold([], 0, 60_000) === 0, String(countRebindsInHold(rows, 0, 60_000)));
 }
 console.log(`\ntest-testnet-drivers: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

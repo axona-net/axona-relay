@@ -70,3 +70,12 @@ export async function betweenRunsCheck({ ping }) {
   if (!(p?.sent > 0)) return 'the gateway ping sent nothing';
   return p.received === p.sent ? null : `this Mac lost ${p.sent - p.received} of ${p.sent} pings to its own gateway`;
 }
+
+/**
+ * The controller's rebindsInHold: how many times a cut node was closed AT ITS BIND (a new handle) inside the cut hold.
+ * linkRows are link-cut-control rows from every relay (readRunRows.linkRows). Any count above zero makes the run
+ * separation-suspect: between that dial and its bind a channel to a cut node was open.
+ */
+export function countRebindsInHold(linkRows, holdFrom, holdTo) {
+  return linkRows.filter((r) => r.action === 'cut' && r.via === 'bind' && Number.isFinite(r.at) && r.at >= holdFrom && r.at <= holdTo).length;
+}
