@@ -242,3 +242,27 @@ separately approved testnet run 0. Local work stays on the in-memory transport.
   then replays every id once. Assisted link restoration is recorded apart from the time
   to one root. Observed: about 7.8 s to one root. An in-process sim's time; it says
   nothing about a fleet finding itself again.
+
+## The run controller (`controller.mjs`)
+
+The order of a measurement and nothing else. It starts no process, opens no socket and
+reads no file: every effect goes through a driver the caller hands in.
+
+A run: control written for this run's topic with the sync trace on; preload (the expected
+keys are fixed here); LINK cut held for its full time with separation checked; one write
+on each side; TWO roots read or the run is `no-split`; release, with `assisted` recorded
+when the driver helped the link back; wait for one root up to the budget, where a
+TIMEOUT IS A RESULT; control removed; a clean interval; rows scored by `score.mjs`, with
+delayed and erased frames on separate lines and replica and ordinary sync frames counted.
+
+`preflight` refuses the sheet unless six relays each report the fault switch AND the
+observation log installed, a rollback record with a service check exists, and a watchdog
+of THIS run is running. A stop condition is asked at every wait and ends the sheet. A run
+is not started when its worst case would pass the wall budget. A run marked `gate` (run 0)
+that does not converge ends the sheet.
+
+- `test-controller.mjs`: 7 checks, fake drivers and a fake clock. Every way a run ends.
+- `test-controller-sim.mjs <kernel worktree>`: 4 checks. The controller over six real
+  kernel peers on the in-memory transport: a check run, a 200 ms delay run, and a run with
+  every hand-over frame erased, which ends as a timeout and is still scored. Its link
+  restoration is the sim's own act, so every run is marked assisted. In-process times.
