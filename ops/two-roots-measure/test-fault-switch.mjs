@@ -248,11 +248,23 @@ async function emptyScene(name) {
     plain === 0 && traced.length === 1 && traced[0].action === 'pass' && traced[0].replicate === true && traced[0].msgs === 3 && shaped.length === 2 && shaped[1].action === 'drop' && shaped[1].replicate === true && shaped[1].corr === '' && unscoped === 2, JSON.stringify({ plain, traced, shaped: shaped[1], unscoped }));
   await S.drain(20);
 }
+{ // 16. the sender is recorded, and a single ordered pair can be shaped
+  const S = await scene('fs-from', 1);
+  const tHex = idHex(S.Lt.topicId).toLowerCase();
+  const n0 = sw.rows().length;
+  setControl({ enabled: true, seed: 1, peers: [S.aHex, S.bHex], fromPeers: [S.aHex], types: null, dropPct: 100, delayMs: 0, topics: [tHex.slice(0, 12)] });
+  S.W.am._route(S.lId, 'pubsub:mergeclosed', { topicId: tHex, corr: 'e'.repeat(32) });    // A -> B: named sender
+  S.Ln.am._route(S.wId, 'pubsub:mergeclosed', { topicId: tHex, corr: 'f'.repeat(32) });   // B -> A: sender not named
+  const r = sw.rows().slice(n0);
+  check('16 SENDER: every row carries the sender it was routed by as well as the target. With fromPeers naming A, a frame from A to B is dropped and a frame from B to A, though its target is also named, is not touched: one ordered pair shaped and no other',
+    r.length === 1 && r[0].action === 'drop' && r[0].from === S.aHex.slice(0, 10) && r[0].to === S.bHex.slice(0, 10), JSON.stringify(r));
+  await S.drain(20);
+}
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();
   check('8 every row is also in the JSONL log, numbered without a gap; every delayed frame ends in exactly one release or one discard; and carries no full node id (10 hex of the target, 8 of the round id): counts by action add up to the rows written',
-    lines.length === c.pass + c.drop + c.delay + c.discard + c.release && lines.filter((l) => l.action === 'delay').length === lines.filter((l) => l.action === 'release' || l.action === 'discard').length && lines.every((l, i) => l.n === i + 1 && l.to.length === 10 && l.corr.length <= 8 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)), JSON.stringify({ lines: lines.length, c }));
+    lines.length === c.pass + c.drop + c.delay + c.discard + c.release && lines.filter((l) => l.action === 'delay').length === lines.filter((l) => l.action === 'release' || l.action === 'discard').length && lines.every((l, i) => l.n === i + 1 && l.to.length === 10 && (l.from === null || l.from.length === 10) && l.corr.length <= 8 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)), JSON.stringify({ lines: lines.length, c }));
 }
 sw.stop();
 rmSync(dir, { recursive: true, force: true });

@@ -193,3 +193,15 @@ to the topic, so the closer root is a natural member once it can be reached.
 
 The switch records replicate frames on named topics under `syncTrace`, and shapes them
 only under their own opt-in `replicate: true`. `test-fault-switch.mjs` is 15 checks.
+
+## Review round 4 (Aster 3d7897e0), 2026-12-24
+
+- **Reconciliation refuses malformed evidence.** A confirmed row needs a counted live
+  echo of exactly one: zero or a missing count is `echo-missing`. Two publisher rows for
+  one key is `duplicate-row`. An expected key listed twice is named in `malformed` and
+  counted once. None is clean or full. `test-probe.mjs`: 11 checks.
+- **Switch rows carry the sender.** Every row has `from` and `to`. `fromPeers` scopes
+  shaping to named senders, so one ordered pair can be shaped. A row is a route ATTEMPT
+  at the sender, not an arrival. `test-fault-switch.mjs`: 16 checks.
+- **Sim label.** The trace line printed every non-pull frame as an "answer", replicate
+  included. It now prints sender, target and the actual frame type.

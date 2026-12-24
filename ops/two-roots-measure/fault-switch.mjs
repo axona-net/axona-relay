@@ -27,6 +27,9 @@
 // sync-trace) and never drops or delays them. Ignored without "topics", and when "sync" is on.
 // Optional "replicate": true SHAPES replication frames on the named topics (rows marked replicate:true);
 // without it, "syncTrace" records them and never shapes them.
+// Optional "fromPeers": sender ids; with it only frames FROM those senders TO "peers" are touched.
+// Every row carries `from` (10 hex of the sender) and `to`. A row is a ROUTE ATTEMPT at the sender:
+// it does not show that the frame arrived.
 // LOG ROWS: pass, drop, delay (queued), release (sent, with the actual wait),
 // discard (queued, then the control went away).
 //   { "enabled": true, "seed": 1,
@@ -61,7 +64,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   const disable = (why) => {
     if (st.ctl) st.gen++;                                    // every queued delayed frame belongs to a dead generation
     st.ctl = null; st.mtime = -1;
-    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, to: f.to, corr: f.corr, topic: f.topic, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
+    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, from: f.from, to: f.to, corr: f.corr, topic: f.topic, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
     st.queues.clear();
   };
   const refresh = () => {
@@ -72,15 +75,19 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     st.mtime = m;
     if (!c || c.enabled !== true) { disable('disabled'); return; }
     if (!st.ctl) st.gen++;
-    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, replicate: c.replicate === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), fromPeers: Array.isArray(c.fromPeers) && c.fromPeers.length ? new Set(c.fromPeers.map(lc)) : null, types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, replicate: c.replicate === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
   };
   /** Decide and act for ONE emission. `send` performs the real send and returns its promise. */
-  const handle = (targetHex, type, payload, send) => {
+  const handle = (targetHex, type, payload, send, fromHex = null) => {
     refresh();
     const c = st.ctl;
     if (!c || !c.peers.has(targetHex)) return send();
+    // `peers` names TARGETS. `fromPeers`, when given, also names SENDERS, so one ordered pair can be shaped
+    // and no other. A row always carries the sender it was routed by.
+    if (c.fromPeers && !(fromHex && c.fromPeers.has(fromHex))) return send();
+    const fromShort = fromHex ? fromHex.slice(0, 10) : null;
     // REPLICATION is not a hand-over frame and is not in the type list. A root that receives a replica for a
     // topic it roots keeps its claim and unions the bodies in (the kernel's UNION_AT_ROOT policy), so between
     // two roots it moves custody with no round. It is RECORDED under syncTrace, and SHAPED only under its own
@@ -89,7 +96,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
       const tHex = lc(payload?.topicId ?? '');
       if (!c.topics || !c.topics.some((pre) => tHex.startsWith(pre))) return send();
       if (!c.replicate) {
-        if (c.syncTrace) log({ at: now(), type, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, replicate: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: null });
+        if (c.syncTrace) log({ at: now(), type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, replicate: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: null });
         return send();
       }
     } else if (!c.types.has(type)) return send();
@@ -107,14 +114,14 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     // or delays one. It is how a run shows custody moving beside the round.
     if (isSync && c.topics && c.syncTrace && !c.sync) {
       const tHex = lc(payload?.topicId ?? '');
-      if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), type, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
+      if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
       return send();
     }
     if (!isRound && !isRepl && !(c.sync && c.topics && isSync)) return send();
     // SCOPE: when the control names topics, only those topics' rounds.
     if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
-    const base = { at: t, type, to: targetHex.slice(0, 10), corr: isRound && !isRepl ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRepl ? { sync: true, replicate: true } : (isRound ? {} : { sync: true })) };
+    const base = { at: t, type, from: fromShort, to: targetHex.slice(0, 10), corr: isRound && !isRepl ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRepl ? { sync: true, replicate: true } : (isRound ? {} : { sync: true })) };
     if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
@@ -128,7 +135,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
       st.queues.set(targetHex, q);
       const gen = st.gen, due = t + c.delayMs;
       let resolve; const out = new Promise((res) => { resolve = res; });
-      const f = { type, to: base.to, corr: base.corr, topic: base.topic, resolve, done: false };
+      const f = { type, from: base.from, to: base.to, corr: base.corr, topic: base.topic, resolve, done: false };
       q.pending.add(f);
       log({ ...base, action: 'delay', why: c.delayMs > 0 ? 'delay' : 'behind-queue', delayMs: c.delayMs });
       q.tail = q.tail.then(() => new Promise((res) => { const h = setTimeout(res, Math.max(0, due - now())); h.unref?.(); })).then(() => {
@@ -138,7 +145,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
         q.pending.delete(f);
         if (f.done || gen !== st.gen) return;                 // discarded by a disable (which logged it)
         f.done = true;
-        log({ at: now(), action: 'release', why: 'due', type, to: base.to, corr: base.corr, topic: base.topic, delayMs: now() - t });   // the ACTUAL wait
+        log({ at: now(), action: 'release', why: 'due', type, from: base.from, to: base.to, corr: base.corr, topic: base.topic, delayMs: now() - t });   // the ACTUAL wait
         return Promise.resolve().then(send).then(resolve, (e) => resolve({ consumed: false, error: String(e?.message || e) }));
       });
       return out;
@@ -155,7 +162,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     // decided one emission twice, and under a delay the outer copy waited in
     // the queue behind itself and the frame never left (Aster 5adcfa25).
     const route = P._route;
-    P._route = function (targetBig, type, payload) { return handle(hexOf(targetBig), type, payload, () => route.call(this, targetBig, type, payload)); };
+    P._route = function (targetBig, type, payload) { let me = null; try { me = hexOf(this.nodeId); } catch { me = null; } return handle(hexOf(targetBig), type, payload, () => route.call(this, targetBig, type, payload), me); };
     P.__twoRootsFaultSwitch = true;
     const un = () => { P._route = route; delete P.__twoRootsFaultSwitch; };
     st.installed.push(un);

@@ -149,7 +149,7 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
     const dropped = sw.rows().slice(n0).filter((r) => r.action === 'drop');
     const trace = sw.rows().slice(n0).filter((r) => r.why === 'sync-trace');
     const name = (h) => (h === aRoot.hex.slice(0, 10) ? 'rootA' : (h === bRoot.hex.slice(0, 10) ? 'rootB' : (S.A.some((p) => p.hex.slice(0, 10) === h) ? 'otherA' : 'otherB')));
-    const traced = trace.map((r) => `${r.type === 'pubsub:pullup' ? 'pull' : 'answer'}->${name(r.to)}${r.type === 'pubsub:pullup' ? `(since ${r.sinceHw === 0 ? '0' : 'hw'})` : `(${r.msgs} msgs)`}`);
+    const traced = trace.map((r) => `${name(r.from)}>${name(r.to)}:${r.type.replace('pubsub:', '')}${r.type === 'pubsub:pullup' ? `(since ${r.sinceHw === 0 ? '0' : 'hw'})` : `(${r.msgs} msgs)`}`);   // the ACTUAL frame type, sender and target; a route attempt, not an arrival
     const held = S.roots().length;
     clearControl();
     const union = raw.flatMap((p) => p.logs).filter((l) => l.ev === 'split-union-pull' && l.at >= healAt).length;   // at ANY peer, and only since the path returned
@@ -157,7 +157,7 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
     check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. No message is lost at either. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
       dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aN >= 1 && bN >= 1,
       JSON.stringify({ dropped: dropped.map((r) => r.type), held, aN, bN, union }));
-    console.log(`     observed: ordinary sync on this topic, by target: ${traced.join(', ') || 'none'}`);
+    console.log(`     observed: ordinary sync and replication attempts on this topic (sender>target:type): ${traced.join(', ') || 'none'}`);
     console.log(`     observed: AUTHORITY not converged (${held} roots); CACHE UNION ${aN + bN > 2 ? 'reached at one root' : 'not reached'} (messages held ${aN} and ${bN}); split-union-pull rows since the path returned, any peer: ${union}`);
   }
 }

@@ -92,6 +92,16 @@ const topic = (n) => ({ region: 'useast', owner: null, name: 'two-roots-probe/' 
     && extra.strays === 1 && extra.clean === false
     && good.clean === true && good.full === true && good.coverage.complete === true && unread.clean === true && unread.full === false && unread.storage === 'not-read',
     JSON.stringify({ nothing: [nothing.clean, nothing.storage], twoEchoes: twoEchoes.messages[0].outcome, reused: reused.messages.map((m) => m.outcome), short: short.coverage, extra: extra.strays, good: [good.clean, good.full] }));
+  // malformed evidence (Aster 3d7897e0): a matching id and a confirmation time are not enough
+  const noEcho = reconcile({ rows: [row(0, id('a'), 0)] }, rd([[0, 1, id('a')]]), new Set([id('a')]), { expectedKeys: ['z:0'] });
+  const omitted = (() => { const r = row(0, id('a')); delete r.echoes; return reconcile({ rows: [r] }, rd([[0, 1, id('a')]]), new Set([id('a')]), { expectedKeys: ['z:0'] }); })();
+  const twoRows = reconcile({ rows: [row(0, id('a')), row(0, id('a'))] }, rd([[0, 1, id('a')]]), new Set([id('a')]), { expectedKeys: ['z:0'] });
+  const twiceExpected = reconcile({ rows: [row(0, id('a'))] }, rd([[0, 1, id('a')]]), new Set([id('a')]), { expectedKeys: ['z:0', 'z:0'] });
+  check('1f MALFORMED EVIDENCE IS REFUSED, not scored: a confirmed row with ZERO live echoes, or with the echo count missing, is echo-missing; TWO publisher rows for one key is duplicate-row and is named; an expected key listed TWICE is named and counted once. None of the four is clean or full, though each has a matching id, a confirmation time, one replay and the id at the root',
+    noEcho.messages[0].outcome === 'echo-missing' && noEcho.full === false && omitted.messages[0].outcome === 'echo-missing' && omitted.full === false
+    && twoRows.messages[0].outcome === 'duplicate-row' && twoRows.malformed.duplicateRows.join() === 'z:0' && twoRows.wellFormed === false && twoRows.full === false
+    && twiceExpected.malformed.duplicateExpected.join() === 'z:0' && twiceExpected.total === 1 && twiceExpected.clean === false && twiceExpected.full === false && good.wellFormed === true,
+    JSON.stringify({ noEcho: noEcho.messages[0].outcome, omitted: omitted.messages[0].outcome, twoRows: [twoRows.messages[0].outcome, twoRows.full], twice: [twiceExpected.malformed, twiceExpected.full] }));
   const e1 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 0, storedAtOldRoot: new Set(), storedAtNewRoot: new Set() });
   const e2 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 0, storedAtOldRoot: new Set(), storedAtNewRoot: null });
   const e3 = scoreEmptyPhase({ sentBeforeRelease: 0, primes: 1, storedAtOldRoot: new Set([id('p')]), storedAtNewRoot: new Set() });

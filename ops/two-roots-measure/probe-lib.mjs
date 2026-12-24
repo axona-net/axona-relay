@@ -114,8 +114,14 @@ export async function runReader(peer, desc, { run = null, since = 'all', settleM
  * `full` run may be reported as "storage verified".
  */
 export function reconcile(pub, reader, storedIds = null, { expectedKeys = null } = {}) {
+  // EVIDENCE IS VALIDATED BEFORE IT IS SCORED. Two publisher rows for one key, or one expected key listed twice,
+  // is malformed evidence: a Map would silently keep one and the run would score as if nothing were wrong.
+  const rowCount = new Map(); for (const r of pub.rows) rowCount.set(r.key, (rowCount.get(r.key) || 0) + 1);
+  const duplicateRows = [...rowCount].filter(([, n]) => n > 1).map(([k]) => k);
+  const expList = expectedKeys ? [...expectedKeys] : pub.rows.map((r) => r.key);
+  const duplicateExpected = expectedKeys ? [...new Set(expList.filter((k, i) => expList.indexOf(k) !== i))] : [];
   const byKey = new Map(pub.rows.map((r) => [r.key, r]));
-  const expected = expectedKeys ? [...expectedKeys] : pub.rows.map((r) => r.key);
+  const expected = [...new Set(expList)];
   const idKeys = new Map();   // message id -> the keys it was seen under
   const note = (id, key) => { if (!id) return; if (!idKeys.has(id)) idKeys.set(id, new Set()); idKeys.get(id).add(key); };
   for (const r of pub.rows) for (const id of (r.msgIds ?? (r.msgId ? [r.msgId] : []))) note(id, r.key);
@@ -134,7 +140,9 @@ export function reconcile(pub, reader, storedIds = null, { expectedKeys = null }
     else if (fresh > 1) outcome = 'duplicated';
     else if (r.confirmedAt === null) outcome = fresh === 1 ? 'sent-unconfirmed-read-once' : 'sent-unconfirmed-unread';
     else if (fresh !== 1) outcome = 'confirmed-but-unread';
-    else if ((r.echoes ?? 1) > 1) outcome = 'duplicated-live';                                 // the witness was delivered it more than once
+    else if (rowCount.get(key) > 1) outcome = 'duplicate-row';                                 // two publisher rows for one key: malformed evidence
+    else if (!Number.isInteger(r.echoes) || r.echoes < 1) outcome = 'echo-missing';             // confirmed without a counted live echo: malformed evidence
+    else if (r.echoes > 1) outcome = 'duplicated-live';                                        // the witness was delivered it more than once
     else if (witnessIds.length > 1 || freshIds.length > 1) outcome = 'id-ambiguous';          // one key under two message ids
     else if (!witnessId || !freshId) outcome = 'id-missing';                                  // delivered, but an id was not seen: not evidence
     else if (witnessId !== freshId) outcome = 'id-mismatch';                                  // the witness and the fresh reader saw different messages
@@ -142,7 +150,7 @@ export function reconcile(pub, reader, storedIds = null, { expectedKeys = null }
     else outcome = 'ok';
     const stored = storedIds === null ? null : (ids.size === 0 ? null : [...ids].every((id) => storedIds.has(id)));
     out.push({ key, k: r.k, sent: r.sentAt !== null, confirmed: r.confirmedAt !== null, confirmMs: r.confirmedAt !== null && r.sentAt !== null ? r.confirmedAt - r.sentAt : null,
-      witnessId, freshId, witnessIds, freshIds, liveEchoes: r.echoes ?? null, stored, freshReads: fresh, outcome, sendError: r.sendError });
+      witnessId, freshId, witnessIds, freshIds, liveEchoes: Number.isInteger(r.echoes) ? r.echoes : null, stored, freshReads: fresh, outcome, sendError: r.sendError });
   }
   const counts = {}; for (const o of out) counts[o.outcome] = (counts[o.outcome] || 0) + 1;
   const exp = new Set(expected);
@@ -151,8 +159,10 @@ export function reconcile(pub, reader, storedIds = null, { expectedKeys = null }
   const coverage = { expected: expected.length, attempted, complete: expected.length > 0 && attempted === expected.length };
   const delivered = out.filter((o) => o.freshReads > 0 || o.confirmed);
   const storage = storedIds === null ? 'not-read' : (delivered.length === 0 ? 'nothing-to-check' : (delivered.every((o) => o.stored === true) ? 'consistent' : 'contradicted'));
-  const clean = coverage.complete && out.every((o) => o.outcome === 'ok') && strays === 0 && storage !== 'contradicted';
-  return { messages: out, counts, total: out.length, coverage, strays, storage, clean, full: clean && storage === 'consistent' };
+  const malformed = { duplicateRows, duplicateExpected };
+  const wellFormed = duplicateRows.length === 0 && duplicateExpected.length === 0;
+  const clean = wellFormed && coverage.complete && out.every((o) => o.outcome === 'ok') && strays === 0 && storage !== 'contradicted';
+  return { messages: out, counts, total: out.length, coverage, strays, storage, malformed, wellFormed, clean, full: clean && storage === 'consistent' };
 }
 
 /**
