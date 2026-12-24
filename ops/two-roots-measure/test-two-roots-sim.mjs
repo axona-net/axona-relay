@@ -141,20 +141,24 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
   const aRoot = S.A.find((p) => S.role(p)?.isRoot), bRoot = S.B.find((p) => S.role(p)?.isRoot);
   if (!aRoot || !bRoot) check('4 (two roots did not form)', false);
   else {
-    setControl({ enabled: true, seed: 1, peers: [aRoot.hex, bRoot.hex], types: null, dropPct: 100, delayMs: 0, topics: [S.tHex.slice(0, 12)] });
-    const n0 = sw.rows().length;
+    setControl({ enabled: true, seed: 1, peers: raw.map((p) => p.hex), types: null, dropPct: 100, delayMs: 0, topics: [S.tHex.slice(0, 12)], syncTrace: true });   // this topic's hand-over frames erased at every peer; its ordinary sync only RECORDED, at every peer
+    const n0 = sw.rows().length; const healAt = Date.now();
     await link(S.A[0], S.B[0]);
     const lr = S.role(aRoot); lr.formedAt = Date.now() - ROOT_VERIFY_FIRST_MS - 1; lr.lastVerify = 0;
     aRoot.am._verifyRoots(Date.now()); await wait(800);
     const dropped = sw.rows().slice(n0).filter((r) => r.action === 'drop');
+    const trace = sw.rows().slice(n0).filter((r) => r.why === 'sync-trace');
+    const name = (h) => (h === aRoot.hex.slice(0, 10) ? 'rootA' : (h === bRoot.hex.slice(0, 10) ? 'rootB' : (S.A.some((p) => p.hex.slice(0, 10) === h) ? 'otherA' : 'otherB')));
+    const traced = trace.map((r) => `${r.type === 'pubsub:pullup' ? 'pull' : 'answer'}->${name(r.to)}${r.type === 'pubsub:pullup' ? `(since ${r.sinceHw === 0 ? '0' : 'hw'})` : `(${r.msgs} msgs)`}`);
     const held = S.roots().length;
     clearControl();
-    const union = [...aRoot.logs, ...bRoot.logs].filter((l) => l.ev === 'split-union-pull').length;
+    const union = raw.flatMap((p) => p.logs).filter((l) => l.ev === 'split-union-pull' && l.at >= healAt).length;   // at ANY peer, and only since the path returned
     const aN = S.role(aRoot).cache.length, bN = S.role(bRoot).cache.length;
     check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. No message is lost at either. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
       dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aN >= 1 && bN >= 1,
       JSON.stringify({ dropped: dropped.map((r) => r.type), held, aN, bN, union }));
-    console.log(`     observed: AUTHORITY not converged (${held} roots); CACHE UNION ${aN + bN > 2 ? 'reached at one root' : 'not reached'} (messages held ${aN} and ${bN}); split-union-pull rows ${union}`);
+    console.log(`     observed: ordinary sync on this topic, by target: ${traced.join(', ') || 'none'}`);
+    console.log(`     observed: AUTHORITY not converged (${held} roots); CACHE UNION ${aN + bN > 2 ? 'reached at one root' : 'not reached'} (messages held ${aN} and ${bN}); split-union-pull rows since the path returned, any peer: ${union}`);
   }
 }
 sw.stop(); rmSync(dir, { recursive: true, force: true });

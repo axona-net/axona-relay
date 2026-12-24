@@ -158,3 +158,25 @@ runs the root check at once) there is one root holding exactly the union.
 
 NOT shown: two processes; the handshake; native rediscovery or the root check's own
 timing; a relay; more than two peers.
+
+## The sync trace (2026-12-24)
+
+`syncTrace: true` in the control file, with `topics`, RECORDS every ordinary sync pull
+and answer on those topics (a pass row, why `sync-trace`, the pull with its `sinceHw`,
+the answer with its message count) and never drops or delays one.
+`test-fault-switch.mjs` is now 14 checks.
+
+The two forms, read in the kernel at `9d9d1a1` (`wireHandlers.js` near 395,
+`syncEngine.js` `_syncPullAwait`): a role holder that receives a subscribe pulls from
+the subscriber as REPLAY_UP when the subscriber's high water is above its own (no log
+row), or as SPLIT_UNION when the subscriber's low water is below its own (logged, once
+per peer and low water). Both send a pull-up with no round id; the answer is a replay
+with no round id.
+
+CORRECTION to check 4 of the sim test as first written. It counted `split-union-pull`
+rows since the START of the scene, so rows logged inside one group before the path
+returned were read as crossings. It now counts only rows after the path returns, at
+any peer, and traces ordinary sync at all six peers. In 20 runs since: no crossing, no
+such row, no traced pull. The crossing seen in four early runs (one root holding both
+messages with every hand-over frame dropped) is NOT reproduced and its path is NOT
+known.

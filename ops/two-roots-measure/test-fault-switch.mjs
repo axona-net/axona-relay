@@ -218,6 +218,19 @@ async function emptyScene(name) {
     unscoped === 0 && other === 0 && rowsNow.length === 1 && rowsNow[0].action === 'drop' && rowsNow[0].sync === true && rowsNow[0].corr === '' && rowsNow[0].type === 'pubsub:pullup', JSON.stringify({ unscoped, other, rows: rowsNow }));
   await S.drain(20);
 }
+{ // 14. the sync trace records and never shapes
+  const S = await scene('fs-trace', 1);
+  const tHex = idHex(S.Lt.topicId).toLowerCase();
+  const n0 = sw.rows().length;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, syncTrace: true, topics: [tHex.slice(0, 12)] });   // 100% loss on hand-over frames; the trace must NOT drop a sync frame
+  S.W.am._route(S.lId, 'pubsub:pullup', { topicId: tHex, sinceHw: 7, parentId: S.aHex });
+  S.W.am._route(S.lId, 'pubsub:replayup', { topicId: tHex, msgs: [{}, {}], dels: [] });
+  S.W.am._route(S.lId, 'pubsub:mergeclosed', { topicId: tHex, corr: 'd'.repeat(32) });
+  const r = sw.rows().slice(n0);
+  check('14 THE SYNC TRACE: with syncTrace on and 100% loss set, an ordinary pull and its answer on the named topic are each RECORDED (pass, why sync-trace, marked sync, the pull with its sinceHw and the answer with its message count) and NOT dropped; the hand-over frame beside them is dropped as before',
+    r.length === 3 && r[0].action === 'pass' && r[0].why === 'sync-trace' && r[0].sync === true && r[0].sinceHw === 7 && r[1].action === 'pass' && r[1].msgs === 2 && r[2].action === 'drop' && r[2].why === 'loss' && !r[2].sync, JSON.stringify(r));
+  await S.drain(20);
+}
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();

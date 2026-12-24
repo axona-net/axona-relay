@@ -23,6 +23,8 @@
 // Optional "sync": true, the PAIRED CONTROL: also shape the ordinary sync pull and its
 // answer (which carry no round id) for the named topics. Off by default; ignored without
 // "topics". Such rows carry sync:true and an empty round id.
+// Optional "syncTrace": true records those same ordinary pulls and answers (pass rows, why
+// sync-trace) and never drops or delays them. Ignored without "topics", and when "sync" is on.
 // LOG ROWS: pass, drop, delay (queued), release (sent, with the actual wait),
 // discard (queued, then the control went away).
 //   { "enabled": true, "seed": 1,
@@ -68,7 +70,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     st.mtime = m;
     if (!c || c.enabled !== true) { disable('disabled'); return; }
     if (!st.ctl) st.gen++;
-    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
   };
@@ -84,7 +86,16 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     const isRound = typeof corr === 'string' && !!corr;
     // THE PAIRED CONTROL, off unless a run asks for it: `sync: true` also shapes the ORDINARY sync pull
     // and its answer (no round id), and only when `topics` names the topics. Without `topics` it stays off.
-    if (!isRound && !(c.sync && c.topics && (type === 'pubsub:pullup' || type === 'pubsub:replayup'))) return send();
+    const isSync = !isRound && (type === 'pubsub:pullup' || type === 'pubsub:replayup');
+    // THE TRACE, also off unless asked: `syncTrace: true` RECORDS each ordinary sync pull and answer for the
+    // named topics (a pass row, why sync-trace, with how many messages the answer carries) and never drops
+    // or delays one. It is how a run shows custody moving beside the round.
+    if (isSync && c.topics && c.syncTrace && !c.sync) {
+      const tHex = lc(payload?.topicId ?? '');
+      if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), type, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
+      return send();
+    }
+    if (!isRound && !(c.sync && c.topics && isSync)) return send();
     // SCOPE: when the control names topics, only those topics' rounds.
     if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
