@@ -180,3 +180,16 @@ any peer, and traces ordinary sync at all six peers. In 20 runs since: no crossi
 such row, no traced pull. The crossing seen in four early runs (one root holding both
 messages with every hand-over frame dropped) is NOT reproduced and its path is NOT
 known.
+
+## Replication between two roots (2026-12-24)
+
+The crossing in the erased hand-over scene is REPLICATION. In 30 sim runs, 6 ended with
+one root holding the other's message, and each of the 6 (none of the other 24) carried a
+replicate frame from the root that should yield to the other root. It is a named kernel
+policy, read at `9d9d1a1`: `syncEngine.js` `UNION_AT_ROOT` ("a REPLICATE arriving at a
+node that itself holds the ROOT claim": full union, the receiver keeps its claim), taken
+in `wireHandlers.js` `_onReplicate` (1205). The sender's cohort is the K nodes closest
+to the topic, so the closer root is a natural member once it can be reached.
+
+The switch records replicate frames on named topics under `syncTrace`, and shapes them
+only under their own opt-in `replicate: true`. `test-fault-switch.mjs` is 15 checks.

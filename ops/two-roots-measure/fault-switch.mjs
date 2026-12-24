@@ -25,6 +25,8 @@
 // "topics". Such rows carry sync:true and an empty round id.
 // Optional "syncTrace": true records those same ordinary pulls and answers (pass rows, why
 // sync-trace) and never drops or delays them. Ignored without "topics", and when "sync" is on.
+// Optional "replicate": true SHAPES replication frames on the named topics (rows marked replicate:true);
+// without it, "syncTrace" records them and never shapes them.
 // LOG ROWS: pass, drop, delay (queued), release (sent, with the actual wait),
 // discard (queued, then the control went away).
 //   { "enabled": true, "seed": 1,
@@ -70,7 +72,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     st.mtime = m;
     if (!c || c.enabled !== true) { disable('disabled'); return; }
     if (!st.ctl) st.gen++;
-    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
+    st.ctl = { peers: new Set((c.peers || []).map(lc)), types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, replicate: c.replicate === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
   };
@@ -78,7 +80,19 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   const handle = (targetHex, type, payload, send) => {
     refresh();
     const c = st.ctl;
-    if (!c || !c.peers.has(targetHex) || !c.types.has(type)) return send();
+    if (!c || !c.peers.has(targetHex)) return send();
+    // REPLICATION is not a hand-over frame and is not in the type list. A root that receives a replica for a
+    // topic it roots keeps its claim and unions the bodies in (the kernel's UNION_AT_ROOT policy), so between
+    // two roots it moves custody with no round. It is RECORDED under syncTrace, and SHAPED only under its own
+    // opt-in `replicate: true`; both need `topics`.
+    if (type === 'pubsub:replicate') {
+      const tHex = lc(payload?.topicId ?? '');
+      if (!c.topics || !c.topics.some((pre) => tHex.startsWith(pre))) return send();
+      if (!c.replicate) {
+        if (c.syncTrace) log({ at: now(), type, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, replicate: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: null });
+        return send();
+      }
+    } else if (!c.types.has(type)) return send();
     // ONLY HAND-OVER FRAMES. Every frame of a round carries the round's id: `corr`,
     // or `merge.corr` on the completion subscribe. An ordinary pull-up, replay or
     // subscribe of the same type carries none and is never touched or counted.
@@ -86,7 +100,8 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     const isRound = typeof corr === 'string' && !!corr;
     // THE PAIRED CONTROL, off unless a run asks for it: `sync: true` also shapes the ORDINARY sync pull
     // and its answer (no round id), and only when `topics` names the topics. Without `topics` it stays off.
-    const isSync = !isRound && (type === 'pubsub:pullup' || type === 'pubsub:replayup');
+    const isRepl = type === 'pubsub:replicate';
+    const isSync = !isRound && !isRepl && (type === 'pubsub:pullup' || type === 'pubsub:replayup');
     // THE TRACE, also off unless asked: `syncTrace: true` RECORDS each ordinary sync pull and answer for the
     // named topics (a pass row, why sync-trace, with how many messages the answer carries) and never drops
     // or delays one. It is how a run shows custody moving beside the round.
@@ -95,11 +110,11 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
       if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), type, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
       return send();
     }
-    if (!isRound && !(c.sync && c.topics && isSync)) return send();
+    if (!isRound && !isRepl && !(c.sync && c.topics && isSync)) return send();
     // SCOPE: when the control names topics, only those topics' rounds.
     if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
-    const base = { at: t, type, to: targetHex.slice(0, 10), corr: isRound ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRound ? {} : { sync: true }) };
+    const base = { at: t, type, to: targetHex.slice(0, 10), corr: isRound && !isRepl ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRepl ? { sync: true, replicate: true } : (isRound ? {} : { sync: true })) };
     if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }

@@ -231,6 +231,23 @@ async function emptyScene(name) {
     r.length === 3 && r[0].action === 'pass' && r[0].why === 'sync-trace' && r[0].sync === true && r[0].sinceHw === 7 && r[1].action === 'pass' && r[1].msgs === 2 && r[2].action === 'drop' && r[2].why === 'loss' && !r[2].sync, JSON.stringify(r));
   await S.drain(20);
 }
+{ // 15. replication: recorded under the trace, shaped only under its own opt-in
+  const S = await scene('fs-repl', 1);
+  const tHex = idHex(S.Lt.topicId).toLowerCase();
+  const repl = () => S.W.am._route(S.lId, 'pubsub:replicate', { topicId: tHex, msgs: [{}, {}, {}], dels: [] });
+  const n0 = sw.rows().length;
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, topics: [tHex.slice(0, 12)] });
+  repl(); const plain = sw.rows().length - n0;                       // neither traced nor shaped
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, topics: [tHex.slice(0, 12)], syncTrace: true });
+  repl(); const traced = sw.rows().slice(n0);
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, topics: [tHex.slice(0, 12)], replicate: true });
+  repl(); const shaped = sw.rows().slice(n0);
+  setControl({ enabled: true, seed: 1, peers: [S.bHex], types: null, dropPct: 100, delayMs: 0, replicate: true });   // no topics: stays off
+  repl(); const unscoped = sw.rows().slice(n0).length;
+  check('15 REPLICATION between roots moves custody with no round, so it is its own setting: with neither option a replicate frame is not touched or counted at 100% loss; with syncTrace it is RECORDED (pass, marked replicate, three messages) and not dropped; with replicate:true it is DROPPED, its row marked replicate and carrying no round id; and without topics the option stays off',
+    plain === 0 && traced.length === 1 && traced[0].action === 'pass' && traced[0].replicate === true && traced[0].msgs === 3 && shaped.length === 2 && shaped[1].action === 'drop' && shaped[1].replicate === true && shaped[1].corr === '' && unscoped === 2, JSON.stringify({ plain, traced, shaped: shaped[1], unscoped }));
+  await S.drain(20);
+}
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();
