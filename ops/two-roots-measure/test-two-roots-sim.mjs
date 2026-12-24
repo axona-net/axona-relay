@@ -142,6 +142,7 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
   if (!aRoot || !bRoot) check('4 (two roots did not form)', false);
   else {
     setControl({ enabled: true, seed: 1, peers: raw.map((p) => p.hex), types: null, dropPct: 100, delayMs: 0, topics: [S.tHex.slice(0, 12)], syncTrace: true });   // this topic's hand-over frames erased at every peer; its ordinary sync only RECORDED, at every peer
+    const aBefore = new Set(S.role(aRoot).cacheIds), bBefore = new Set(S.role(bRoot).cacheIds);   // the ids each root holds BEFORE the path returns
     const n0 = sw.rows().length; const healAt = Date.now();
     await link(S.A[0], S.B[0]);
     const lr = S.role(aRoot); lr.formedAt = Date.now() - ROOT_VERIFY_FIRST_MS - 1; lr.lastVerify = 0;
@@ -154,11 +155,47 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
     clearControl();
     const union = raw.flatMap((p) => p.logs).filter((l) => l.ev === 'split-union-pull' && l.at >= healAt).length;   // at ANY peer, and only since the path returned
     const aN = S.role(aRoot).cache.length, bN = S.role(bRoot).cache.length;
-    check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. No message is lost at either. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
-      dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aN >= 1 && bN >= 1,
-      JSON.stringify({ dropped: dropped.map((r) => r.type), held, aN, bN, union }));
+    const aAfter = new Set(S.role(aRoot).cacheIds), bAfter = new Set(S.role(bRoot).cacheIds);
+    const keepsOwn = [...aBefore].every((x) => aAfter.has(x)) && [...bBefore].every((x) => bAfter.has(x));
+    const crossedToA = [...bBefore].filter((x) => aAfter.has(x)).length, crossedToB = [...aBefore].filter((x) => bAfter.has(x)).length;
+    check('4 ERASURE IS COUNTED AND IS NOT DELAY: the path returns with every hand-over frame between the two roots dropped. The offer is dropped (why loss; the unit is a FRAME) and TWO ROOTS STILL STAND. The id set at each root is read before and after: each still holds its own write. A MESSAGE CAN STILL CROSS, and the line below prints whether one did: the verify\'s subscribe can be answered with an ORDINARY sync pull (logged as split-union-pull in one of its two forms, not logged in the other). That pull carries no round id, so the switch does not touch it. A run that drops hand-over frames does not isolate the two caches',
+      dropped.length >= 1 && dropped.every((r) => r.why === 'loss') && dropped.some((r) => r.type === 'pubsub:mergeoffer') && held === 2 && aBefore.size === 1 && bBefore.size === 1 && keepsOwn && [...aBefore].every((x) => !bBefore.has(x)),
+      JSON.stringify({ dropped: dropped.map((r) => r.type), held, aBefore: aBefore.size, bBefore: bBefore.size, aAfter: aAfter.size, bAfter: bAfter.size, keepsOwn, crossedToA, crossedToB, union }));
     console.log(`     observed: ordinary sync and replication attempts on this topic (sender>target:type): ${traced.join(', ') || 'none'}`);
-    console.log(`     observed: AUTHORITY not converged (${held} roots); CACHE UNION ${aN + bN > 2 ? 'reached at one root' : 'not reached'} (messages held ${aN} and ${bN}); split-union-pull rows since the path returned, any peer: ${union}`);
+    console.log(`     observed: AUTHORITY not converged (${held} roots). By the id sets READ AT EACH ROOT before and after: ${crossedToA} of the other root's ids now at A, ${crossedToB} at B; each root still holds its own. split-union-pull rows since the path returned, any peer: ${union}`);
+  }
+}
+{ // 5. ONE assisted reconnection, then the kernel's OWN root check on its OWN clock
+  clearControl();
+  const S = await scene('unforced');
+  await unlink(S.A[0], S.B[0]);
+  for (let k = 1; k <= 3; k++) { await pub(S.A[2], S, { side: 'A', k, pad: 'x'.repeat(16000) }); await wait(150); }
+  await wait(200);
+  await pub(S.B[2], S, { side: 'B', k: 9 }); await wait(300);
+  const aRoot = S.A.find((p) => S.role(p)?.isRoot), bRoot = S.B.find((p) => S.role(p)?.isRoot);
+  if (!aRoot || !bRoot) check('5 (two roots did not form)', false);
+  else {
+    const idsA = new Set(S.role(aRoot).cacheIds), idsB = new Set(S.role(bRoot).cacheIds), unionIds = new Set([...idsA, ...idsB]);
+    const formed = { a: S.role(aRoot).formedAt, b: S.role(bRoot).formedAt, lvA: S.role(aRoot).lastVerify, lvB: S.role(bRoot).lastVerify };
+    const tLink = Date.now();
+    await link(S.A[0], S.B[0]);                                     // THE ASSISTED STEP: this test restores the one link. Nothing else is assisted.
+    const linkMs = Date.now() - tLink;
+    const tWait = Date.now();
+    const oneRootMs = await until(() => S.roots().length === 1, 120_000, 250).then((ok) => (ok ? Date.now() - tWait : null));
+    await wait(1500);
+    const one = S.roots(); const endIds = one[0] ? new Set(S.role(one[0]).cacheIds) : new Set();
+    const sameSet = endIds.size === unionIds.size && [...unionIds].every((x) => endIds.has(x));
+    // a FRESH reader: a seventh peer that did not exist until now, joined to the far group, reading from the start
+    const fresh = await makePeer(7 + Math.floor(Math.random() * 1000));
+    await link(fresh, S.A[1]); await link(fresh, S.A[2]);
+    const got = new Map(); await fresh.peer.sub(S.desc, (env) => { got.set(env.msgId, (got.get(env.msgId) || 0) + 1); }, { since: 'all' }); await wait(2500);
+    const replay = { n: got.size, once: [...got.values()].every((c) => c === 1), all: [...unionIds].every((x) => got.has(x)) };
+    const untouched = formed.a === S.role(aRoot)?.formedAt || S.role(aRoot)?.isRoot !== true;   // this test never wrote formedAt or lastVerify, and never called _verifyRoots in this scene
+    check('5 ONE ASSISTED RECONNECTION, THEN THE KERNEL ALONE (in-memory transport, six peers). This test restores the one link and does nothing else: it does not set formedAt, does not set lastVerify, and does not call the root check. The kernel\'s own periodic check then finds the closer root, the hand-over runs, and ONE root remains holding exactly the union of the two id sets read under the cut. A peer that did not exist until then, reading from the start, receives every one of those ids once. The times below are an in-process sim\'s and say nothing about a fleet finding itself again',
+      oneRootMs !== null && one.length === 1 && one[0] === S.B[0] && sameSet && unionIds.size === 4 && replay.all && replay.once && replay.n === 4 && untouched,
+      JSON.stringify({ linkMs, oneRootMs, roots: one.length, closest: one[0] === S.B[0], ids: [idsA.size, idsB.size, endIds.size], sameSet, replay }));
+    console.log(`     observed: assisted link restoration ${linkMs} ms (recorded apart); then ${oneRootMs} ms to one root with nothing forced; id union ${endIds.size} of ${unionIds.size}; fresh replay ${replay.n} ids, each once: ${replay.once}`);
+    try { await fresh.peer.stop(); } catch { /* */ }
   }
 }
 sw.stop(); rmSync(dir, { recursive: true, force: true });

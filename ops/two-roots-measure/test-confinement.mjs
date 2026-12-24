@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+// A DIAGNOSTIC, NOT A GATE. Its exit code says only that the diagnostic ran and its
+// observations were as recorded. It prints an ISOLATION VERDICT, and that verdict is
+// what a launcher must read: `requireIsolation()` below throws unless the verdict is
+// exactly 'isolated'. On this profile the verdict is 'not-isolated'.
+//
 // CONFINEMENT FIXTURES for the local rehearsal: is a child process started under a
 // macOS sandbox profile able to reach LOOPBACK and unable to reach anything else?
 // Disposable local processes only. The "non-loopback" endpoint is an address of THIS
@@ -18,6 +23,9 @@ export const LOOPBACK_ONLY_PROFILE = [
   '(allow network-inbound (local ip "localhost:*"))',       // accept and receive: on loopback only
   '(allow network-bind (local ip "localhost:*"))',          // bind: loopback only
 ].join('\n');
+
+/** A launcher calls this with the verdict. Anything but exactly 'isolated' is refused: failure and unknown alike. */
+export function requireIsolation(verdict) { if (verdict !== 'isolated') throw new Error(`isolation not shown (verdict: ${String(verdict)}); refusing to launch`); return true; }
 
 const me = fileURLToPath(import.meta.url);
 if (process.argv[2] === 'client') {
@@ -62,13 +70,21 @@ check('2 CONFINED, loopback PERMITTED: under the profile the child still reaches
   conf.j && conf.j.loopback.tcp === 'ok' && conf.j.loopback.udp === 'ok' && conf.j.bindLoop === 'ok', JSON.stringify(conf.j) + conf.err);
 // WHAT THE PROFILE DOES NOT DO, found by running this (2026-12-24). In the sandbox language "localhost" means THIS
 // HOST, not the loopback interface: the same rules permit this Mac's own interface address and a bind on every
-// interface. So the profile can separate this machine from other machines; it cannot pin a process to 127.0.0.1.
+// interface. So THIS profile cannot pin a process to 127.0.0.1. Whether it keeps a process from reaching ANOTHER
+// machine, or another machine from reaching it, was NOT tested in either direction: no off-host target is used.
 check('3 CONFINED, and NOT pinned to loopback: under the same profile the child ALSO reaches this Mac\'s own non-loopback address over TCP and UDP, and may listen on every interface. The profile does not separate loopback from this machine\'s other addresses. This check records that limit; it is not a success',
   conf.j && conf.j.ownInterface.tcp === 'ok' && conf.j.ownInterface.udp === 'ok' && conf.j.bindWide === 'ok', JSON.stringify(conf.j && { own: conf.j.ownInterface, bindWide: conf.j.bindWide }) + conf.err);
 const none = await new Promise((res) => { const c = spawn('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)', process.execPath, me, 'client', JSON.stringify(targets)], { stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; c.stdout.on('data', (d) => { out += d; }); c.on('close', () => { try { res(JSON.parse(out.trim().split('\n').pop())); } catch { res(null); } }); });
 check('4 the sandbox DOES bite: under a profile that denies all networking the same child is refused on loopback too, TCP, UDP and listen. So check 3 is the meaning of "localhost" in the profile, not a profile that failed to load',
   none && /^refused/.test(none.loopback.tcp) && /^refused/.test(none.loopback.udp) && /^refused/.test(none.bindLoop), JSON.stringify(none));
-console.log('     NOT SHOWN: refusal of an address on ANOTHER machine. That needs a target outside this Mac, and none is used here.');
+console.log('     NOT TESTED, in either direction: traffic to or from ANOTHER machine. No off-host target is used here.');
+// THE VERDICT a launcher reads. 'isolated' only if, under the profile, loopback works AND the own-interface endpoint is
+// refused on TCP and UDP AND a wildcard listen is refused. Anything not observed is 'unknown'.
+const verdict = !conf.j ? 'unknown' : ((conf.j.loopback.tcp === 'ok' && conf.j.loopback.udp === 'ok' && /^refused/.test(conf.j.ownInterface.tcp) && /^refused/.test(conf.j.ownInterface.udp) && /^refused/.test(conf.j.bindWide)) ? 'isolated' : 'not-isolated');
+console.log(`ISOLATION VERDICT: ${verdict}`);
+let refused = false; try { requireIsolation(verdict); } catch { refused = true; }
+check('5 THE VERDICT IS ITS OWN LINE AND A LAUNCHER CANNOT MISREAD IT: with loopback isolation disproved the verdict printed is not-isolated, and requireIsolation refuses it, as it refuses unknown and anything that is not exactly isolated. Checks 1 to 4 passing says the diagnostic ran, never that the process is confined to loopback',
+  verdict === 'not-isolated' && refused && (() => { for (const v of ['unknown', 'not-isolated', '', null, undefined, 'ISOLATED']) { try { requireIsolation(v); return false; } catch { /* refused */ } } try { requireIsolation('isolated'); return true; } catch { return false; } })(), JSON.stringify({ verdict, refused }));
 console.log(`     observed under confinement: loopback tcp ${conf.j?.loopback.tcp}, udp ${conf.j?.loopback.udp}; own interface tcp ${conf.j?.ownInterface.tcp}, udp ${conf.j?.ownInterface.udp}; listen on all interfaces: ${conf.j?.bindWide}`);
 for (const s of servers) { try { s.close(); } catch { /* */ } }
 console.log(`\ntest-confinement: ${passed} passed, ${failed} failed`);

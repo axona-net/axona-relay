@@ -222,3 +222,23 @@ in force; it separates this machine from other machines and nothing finer.
 
 NOT SHOWN: refusal of an address on another machine. That needs a target outside this
 Mac.
+
+## Review round 5 (Aster 6074e2da, 58f760e3; Orion 6ef8a980), 2026-12-24
+
+Both reviewers: no local bridge; the reconnection timing of a real fleet comes from a
+separately approved testnet run 0. Local work stays on the in-memory transport.
+
+- **`test-confinement.mjs` is a diagnostic, not a gate** (5 checks). It prints
+  `ISOLATION VERDICT: not-isolated` and exports `requireIsolation(verdict)`, which
+  throws for anything but exactly `isolated`: failure and unknown alike. Its passing
+  says the diagnostic ran, never that a process is confined to loopback. Traffic to or
+  from another machine was not tested in either direction.
+- **`test-two-roots-sim.mjs`** (5 checks, in-memory six-peer transport).
+  Check 4 reads the id set at each root before and after and checks each keeps its own
+  write; a sender trace alone does not show arrival. Check 5 is new: after the cut the
+  test restores ONE link and does nothing else (no `formedAt`, no `lastVerify`, no call
+  to the root check); the kernel's own periodic check finds the closer root, the
+  hand-over runs, one root holds exactly the union, and a peer that did not exist until
+  then replays every id once. Assisted link restoration is recorded apart from the time
+  to one root. Observed: about 7.8 s to one root. An in-process sim's time; it says
+  nothing about a fleet finding itself again.
