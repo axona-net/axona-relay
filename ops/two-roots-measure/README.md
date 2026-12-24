@@ -266,3 +266,25 @@ that does not converge ends the sheet.
   kernel peers on the in-memory transport: a check run, a 200 ms delay run, and a run with
   every hand-over frame erased, which ends as a timeout and is still scored. Its link
   restoration is the sim's own act, so every run is marked assisted. In-process times.
+
+## Testnet driver 1: the link cut from a control file (`link-cut-control.mjs`)
+
+READ in the relay and kernel before writing it: `src/relay.js` builds its transport with
+`webTransport(...)`, whose `MeshManager` is private to that call
+(`vendor/.../transport/web/index.js`). A peer has TWO names at a mesh: the bridge's
+connection handle (`c17`), which changes at every bridge reconnect, and its node id hex,
+which is the sender name on a relayed signal (`deliverMeshSignal`).
+
+So the control names NODE IDS (`{ "enabled": true, "cutNodes": [...] }`), and the module
+wraps `WebRTCTransport.prototype.start` (to reach the mesh) and `.bindPeer` (to apply the
+cut again the moment a cut node authenticates under a new handle). Between that dial and
+its bind a channel to a cut node can be open; the row for it says `via: bind`. Release
+dials nothing. Nothing is cut with no control file.
+
+- `test-link-cut-control.mjs <kernel worktree> <relay checkout>`: 5 checks, two full
+  kernel peers on real WebRTC in one process, no bridge, bound by hand.
+
+NOT ANSWERED BY THIS: a third node joined to both groups is a path between them. On
+testnet that includes any node that is not one of the six relays. The cut list has to
+name every such node at every relay, or the separation check will read one root, and
+the run is then `no-split` or `separation-broken`, not a measurement.

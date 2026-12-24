@@ -1,0 +1,92 @@
+// two-roots-measure / link-cut-control.mjs
+// =====================================================================
+// THE LINK CUT AS A RELAY CAN TAKE IT: from a control file, by NODE ID.
+//
+// Why by node id. A relay knows a peer under two names. On the bridge path
+// its mesh id is the bridge's CONNECTION HANDLE (c17, ...), which changes
+// every time that peer reconnects to the bridge. On the relayed path a
+// signal arrives under the peer's NODE ID hex. A cut that names a handle
+// is over the moment the peer reconnects. So the control names node ids,
+// and this module keeps the cut on whatever handle that node holds:
+//   - at every poll it resolves each cut node to its current mesh id and
+//     cuts both names;
+//   - when the transport BINDS a mesh id to a node id (authentication), it
+//     looks again at once, so a cut node that dialled in under a new handle
+//     is closed at the bind and that handle is cut too.
+// Between the dial and the bind a channel to a cut node CAN be open. It
+// carries no kernel frame before the bind; the row for it says `via: bind`.
+//
+// How it reaches the mesh. The relay's MeshManager is private to its
+// transport, so this wraps WebRTCTransport.prototype.start (which is handed
+// the mesh) and .bindPeer. It is inert with no control file. It never
+// touches the routing table: the kernel drops a peer whose channel closed.
+//
+// CONTROL (JSON at TWO_ROOTS_LINK_CONTROL): { "enabled": true, "cutNodes": ["<66-hex node id>", ...] }
+// Missing, unreadable or enabled:false means NOTHING is cut. RELEASE dials nothing.
+// =====================================================================
+import { readFileSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
+import { installLinkCut } from './link-cut.mjs';
+
+export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250 } = {}) {
+  const st = { want: new Set(), mtime: -2, pairs: [], rows: [], timer: null };
+  const row = (r) => { const o = { at: now(), ...r }; st.rows.push(o); if (st.rows.length > 5000) st.rows.shift(); if (logPath) { try { appendFileSync(logPath, JSON.stringify(o) + '\n'); } catch { /* evidence only */ } } };
+  const short = (h) => String(h).slice(0, 10);
+  function readControl() {
+    let m = -1, want = new Set();
+    try { m = statSync(controlPath).mtimeMs; } catch { m = -1; }
+    if (m === st.mtime) return false;
+    st.mtime = m;
+    if (m !== -1) { try { const c = JSON.parse(readFileSync(controlPath, 'utf8')); if (c && c.enabled === true && Array.isArray(c.cutNodes)) want = new Set(c.cutNodes.filter((h) => typeof h === 'string' && /^[0-9a-f]{66}$/.test(h))); } catch { want = new Set(); } }
+    st.want = want; row({ action: 'control', cutNodes: want.size });
+    return true;
+  }
+  function enforce(pair, via) {
+    for (const hex of st.want) {
+      if (hex === pair.selfHex) continue;
+      let meshId = null; try { meshId = pair.transport._meshIdByNodeId?.get(BigInt('0x' + hex)) ?? null; } catch { meshId = null; }
+      const names = pair.cut.get(hex) || new Set();
+      const add = [hex, meshId].filter((x) => x && !names.has(x));
+      if (add.length) { const r = pair.lc.cut(add); for (const x of add) names.add(x); pair.cut.set(hex, names); row({ action: 'cut', self: short(pair.selfHex), node: short(hex), names: add.map(short), closed: r?.closed ?? r ?? null, via }); }
+    }
+    for (const [hex, names] of [...pair.cut]) if (!st.want.has(hex)) { pair.lc.release([...names]); pair.cut.delete(hex); row({ action: 'release', self: short(pair.selfHex), node: short(hex), names: [...names].map(short) }); }
+  }
+  const refresh = (via = 'poll') => { if (controlPath) readControl(); for (const p of st.pairs) enforce(p, via); };
+  /** Wrap the transport class the relay uses. Returns false when it has no start or bindPeer to wrap. */
+  function attach(WebRTCTransport) {
+    const proto = WebRTCTransport?.prototype;
+    if (typeof proto?.start !== 'function' || typeof proto?.bindPeer !== 'function') return false;
+    const origStart = proto.start, origBind = proto.bindPeer;
+    proto.start = function (nodeId, mesh, ...rest) {
+      const out = origStart.call(this, nodeId, mesh, ...rest);
+      try { if (mesh && !st.pairs.some((p) => p.mesh === mesh)) { const pair = { transport: this, mesh, selfHex: BigInt(nodeId).toString(16).padStart(66, '0'), lc: installLinkCut(mesh, { now, onRow: (r) => row({ action: 'door', self: short(BigInt(nodeId).toString(16).padStart(66, '0')), what: r.action, peer: r.peer, via: r.via ?? null, kind: r.kind ?? null }) }), cut: new Map() }; st.pairs.push(pair); row({ action: 'attached', self: short(pair.selfHex) }); enforce(pair, 'start'); } } catch (e) { row({ action: 'attach-failed', why: String(e?.message || e) }); }
+      return out;
+    };
+    proto.bindPeer = function (...a) { const out = origBind.apply(this, a); try { const p = st.pairs.find((x) => x.transport === this); if (p) enforce(p, 'bind'); } catch { /* evidence only */ } return out; };
+    st.restore = () => { proto.start = origStart; proto.bindPeer = origBind; };
+    return true;
+  }
+  return {
+    attach, refresh,
+    start() { if (!st.timer) { st.timer = setInterval(() => refresh('poll'), pollMs); st.timer.unref?.(); } },
+    stop() { if (st.timer) clearInterval(st.timer); st.timer = null; for (const p of st.pairs) { try { p.lc.uninstall(); } catch { /* */ } } st.pairs.length = 0; st.restore?.(); },
+    rows: () => st.rows.slice(), meshes: () => st.pairs.length,
+    status: () => ({ meshes: st.pairs.length, cutNodes: st.want.size, cutNames: st.pairs.map((p) => [...p.cut.values()].reduce((n, s) => n + s.size, 0)) }),
+  };
+}
+
+// PRELOAD (node --import): only with TWO_ROOTS_LINK_PRELOAD=1 and a control path. Never stops a relay
+// from starting and never fails in silence: what happened is written to TWO_ROOTS_LINK_STATUS and stderr.
+if (process.env.TWO_ROOTS_LINK_CONTROL && process.env.TWO_ROOTS_LINK_PRELOAD === '1') {
+  const { existsSync } = await import('node:fs'); const { pathToFileURL } = await import('node:url'); const { join } = await import('node:path');
+  const status = (o) => { const r = { at: Date.now(), pid: process.pid, ...o }; if (process.env.TWO_ROOTS_LINK_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_LINK_STATUS, JSON.stringify(r)); } catch { /* evidence only */ } } console.error('[two-roots-link-cut] ' + JSON.stringify(r)); };
+  try {
+    const candidates = [join(process.cwd(), 'vendor/axona-protocol/src/transport/web/webrtc.js'), join(process.cwd(), 'node_modules/@axona/protocol/src/transport/web/webrtc.js')];
+    const file = candidates.find((f) => existsSync(f));
+    if (!file) status({ installed: false, why: 'no WebRTCTransport module under the working directory' });
+    else {
+      const mod = await import(pathToFileURL(file).href); const ctl = createLinkCutControl();
+      if (!ctl.attach(mod.WebRTCTransport)) status({ installed: false, why: 'WebRTCTransport has no start or bindPeer to wrap', module: file.replace(process.cwd(), '.') });
+      else { ctl.start(); globalThis.__twoRootsLinkCut = ctl; status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_LINK_CONTROL, note: 'a mesh is attached only when the transport starts; read meshes in the log' }); }
+    }
+  } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }
+}
