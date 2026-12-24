@@ -288,3 +288,22 @@ NOT ANSWERED BY THIS: a third node joined to both groups is a path between them.
 testnet that includes any node that is not one of the six relays. The cut list has to
 name every such node at every relay, or the separation check will read one root, and
 the run is then `no-split` or `separation-broken`, not a measurement.
+
+## Testnet drivers 2 and 3 (`testnet-drivers.mjs`)
+
+Both read only. Every probe of the outside world is handed in.
+
+- `readRunRows`: the relays' files into the rows `score.mjs` takes. ONE source per relay
+  for kernel rows: the observation log when it has rows in the run, else the relay log,
+  and the result names which. A missing or unreadable file, a relay with no kernel rows,
+  a line that does not parse: each is a named problem and the result is not `complete`.
+- `makeStopCheck`: the sheet's stop conditions. A relay is alive only if its manifest pid
+  still has the manifest's start time. Bridge health not 200 or unreadable. Load above 60
+  for two unbroken minutes. A probe topic with no root past 5 minutes. 60 minutes of
+  sheet. David's stop, reported first.
+- `betweenRunsCheck`: ten of ten pings to this Mac's own gateway, or the sheet stops.
+- `test-testnet-drivers.mjs`: 8 checks on fixture text and fake probes. Five mutants,
+  each red in one check.
+
+NOT built: the glue that points these at real relay files and real probes, and the
+publisher, reader and root-census drivers for testnet. Nothing here has touched testnet.

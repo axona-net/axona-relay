@@ -1,0 +1,72 @@
+// two-roots-measure / testnet-drivers.mjs
+// =====================================================================
+// Testnet drivers 2 and 3 for controller.mjs. Both READ ONLY. Neither
+// starts, stops or signals anything, and every probe of the outside world
+// (a file, a process table, a health check, the load, a ping) is handed in,
+// so they are tested on fakes.
+//
+// DRIVER 2, readRunRows: the six relays' files into the rows score.mjs
+// takes. ONE SOURCE PER RELAY for kernel rows: the observation log when it
+// has rows (millisecond times), else the relay's own log (whole seconds),
+// and the result says which. A file that is missing or unreadable, a relay
+// with no kernel rows at all, a line that does not parse: each is a NAMED
+// problem. An empty result is never returned as if it were a quiet run.
+//
+// DRIVER 3, makeStopCheck and betweenRunsCheck: the sheet's stop conditions.
+// A relay is "alive" only if the pid of the run's manifest still has the
+// manifest's START TIME: a reused pid is an exit.
+// =====================================================================
+import { parseRelayLog, parseObsLog } from './score.mjs';
+
+const jsonl = (text, problems, where) => { const out = []; let bad = 0; for (const l of String(text).split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { bad++; } } if (bad) problems.push(`${where}: ${bad} line(s) did not parse`); return out; };
+
+/**
+ * relays: [{ name, logPath, obsPath, faultPath, linkPath }]; read(path) -> text, throws when it cannot.
+ * from/to bound the run in epoch ms (inclusive). stampOffsetMin: the relay log clock's offset from UTC.
+ */
+export function readRunRows({ relays, read, from = -Infinity, to = Infinity, stampOffsetMin = 0 }) {
+  const problems = [], sources = {}, rows = [], faultRows = [], linkRows = [];
+  const get = (r, key, what) => { if (!r[key]) { problems.push(`${r.name}: no ${what} path given`); return null; } try { return read(r[key]); } catch (e) { problems.push(`${r.name}: ${what} not readable (${String(e?.code || e?.message || e)})`); return null; } };
+  const inRun = (t) => Number.isFinite(t) && t >= from && t <= to;
+  for (const r of relays) {
+    const obsText = get(r, 'obsPath', 'observation log'), logText = get(r, 'logPath', 'relay log');
+    const obs = obsText === null ? [] : parseObsLog(obsText, r.name).filter((x) => inRun(x.t));
+    // the whole-second stamp of a relay log row can sit up to 1 s before the run's first millisecond
+    const log = logText === null ? [] : parseRelayLog(logText, r.name, stampOffsetMin).filter((x) => x.t >= from - 1000 && x.t <= to);
+    if (obs.length) { rows.push(...obs); sources[r.name] = { kernelRows: 'observation', n: obs.length, relayLogRows: log.length }; }
+    else if (log.length) { rows.push(...log); sources[r.name] = { kernelRows: 'log-stamp', n: log.length, relayLogRows: log.length }; problems.push(`${r.name}: no observation rows in the run; times fall back to the relay log's whole seconds`); }
+    else { sources[r.name] = { kernelRows: 'none', n: 0, relayLogRows: 0 }; problems.push(`${r.name}: NO kernel rows in the run from either log`); }
+    const f = get(r, 'faultPath', 'fault log'); if (f !== null) for (const x of jsonl(f, problems, `${r.name} fault log`)) if (inRun(x.at)) faultRows.push({ ...x, relay: r.name });
+    const l = get(r, 'linkPath', 'link-cut log'); if (l !== null) for (const x of jsonl(l, problems, `${r.name} link-cut log`)) if (inRun(x.at)) linkRows.push({ ...x, relay: r.name });
+  }
+  rows.sort((a, b) => a.t - b.t); faultRows.sort((a, b) => a.at - b.at); linkRows.sort((a, b) => a.at - b.at);
+  return { rows, faultRows, linkRows, sources, problems, complete: problems.length === 0 };
+}
+
+/**
+ * The stop conditions asked at every wait. Returns async () => null | reason.
+ * manifest: [{ slot, pid, startedAt }]; startOf(pid) -> start-time string or null;
+ * health() -> [{ name, code }]; load() -> 1-minute load; zeroRootMs() -> longest open zero-root interval on a probe topic.
+ */
+export function makeStopCheck({ manifest, startOf, health, load, zeroRootMs = () => 0, userStop = () => false, now = () => Date.now(), sheetStartedAt = now(), loadLimit = 60, loadForMs = 120_000, zeroRootLimitMs = 300_000, sheetLimitMs = 3_600_000 }) {
+  let loadHighSince = null;
+  return async () => {
+    if (await userStop()) return 'David said stop';
+    for (const m of manifest) { const s = await startOf(m.pid); if (s === null) return `relay ${m.slot} exited (pid ${m.pid} is gone)`; if (s !== m.startedAt) return `relay ${m.slot} exited (pid ${m.pid} now belongs to another process)`; }
+    let hs; try { hs = await health(); } catch (e) { return `bridge health could not be read (${String(e?.message || e)})`; }
+    for (const h of hs) if (h.code !== 200) return `bridge ${h.name} health is ${h.code}, not 200`;
+    const l = await load();
+    if (!Number.isFinite(l)) return 'this Mac\'s load could not be read';
+    if (l > loadLimit) { loadHighSince ??= now(); if (now() - loadHighSince >= loadForMs) return `this Mac's load has been above ${loadLimit} for ${Math.round((now() - loadHighSince) / 1000)} s`; } else loadHighSince = null;
+    const z = await zeroRootMs(); if (z > zeroRootLimitMs) return `a probe topic has had no root for ${Math.round(z / 1000)} s`;
+    if (now() - sheetStartedAt >= sheetLimitMs) return `${Math.round(sheetLimitMs / 60000)} minutes of sheet have passed`;
+    return null;
+  };
+}
+
+/** Between runs: this Mac must reach its own gateway with nothing lost. ping() -> { sent, received }. */
+export async function betweenRunsCheck({ ping }) {
+  let p; try { p = await ping(); } catch (e) { return `the gateway ping could not be run (${String(e?.message || e)})`; }
+  if (!(p?.sent > 0)) return 'the gateway ping sent nothing';
+  return p.received === p.sent ? null : `this Mac lost ${p.sent - p.received} of ${p.sent} pings to its own gateway`;
+}
