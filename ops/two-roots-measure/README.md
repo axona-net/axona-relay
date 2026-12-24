@@ -205,3 +205,20 @@ only under their own opt-in `replicate: true`. `test-fault-switch.mjs` is 15 che
   at the sender, not an arrival. `test-fault-switch.mjs`: 16 checks.
 - **Sim label.** The trace line printed every non-pull frame as an "answer", replicate
   included. It now prints sender, target and the actual frame type.
+
+## Confinement fixtures (`test-confinement.mjs`, 4 checks), 2026-12-24
+
+`node ops/two-roots-measure/test-confinement.mjs`
+
+A child started under a macOS sandbox profile, tried against two echo endpoints on this
+Mac: one on loopback, one on the machine's own interface address. Nothing outside the
+machine is contacted and no address is printed.
+
+RESULT: the profile is NOT a loopback pin. In the sandbox language "localhost" means
+this host. Under rules that allow only `localhost`, the child reaches loopback, ALSO
+reaches this Mac's own non-loopback address over TCP and UDP, and may listen on every
+interface. A profile that denies all networking does refuse loopback, so the sandbox is
+in force; it separates this machine from other machines and nothing finer.
+
+NOT SHOWN: refusal of an address on another machine. That needs a target outside this
+Mac.
