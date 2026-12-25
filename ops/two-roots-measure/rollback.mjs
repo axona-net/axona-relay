@@ -17,6 +17,7 @@
 //
 // RESTORE is idempotent and safe to run twice at once (a lock directory):
 //   1 remove the fault switch's control file (queued delayed sends are discarded)
+//     AND the link cut's control file: two controls, both removed, each reported
 //   2 stop every probe the run started
 //   3 for each relay: if the process at its pidfile already matches the
 //     snapshot (directory, commit, allowlisted settings), leave it; otherwise
@@ -101,7 +102,7 @@ async function snapshot(dir, rest) {
     relays.push({ name, pidfile, log: pidfile.replace(/\.pid$/, '.log'), pid, start: startOf(pid), ...d });
   }
   if (new Set(relays.map((r) => r.pid)).size !== EXPECT) throw new Error('snapshot: two names share one process');
-  const snap = { runId: randomBytes(12).toString('hex'), at: Date.now(), relays, control: join(dir, 'control.json'), probes: join(dir, 'probes'), testCwds, verify: { urls, commands } };
+  const snap = { runId: randomBytes(12).toString('hex'), at: Date.now(), relays, control: join(dir, 'control.json'), linkControl: join(dir, 'link-control.json'), probes: join(dir, 'probes'), testCwds, verify: { urls, commands } };
   const bad = validRecord(snap); if (bad) throw new Error(`snapshot: ${bad}`);
   // A result on disk belongs to an EARLIER record. It is moved aside, never left
   // where a disarm of this run could read it.
@@ -162,6 +163,11 @@ async function restore(dir, by) {
     // 1 the fault switch off. This is done whatever else is wrong with the record.
     const control = snap.control || join(dir, 'control.json');
     if (existsSync(control)) { rmSync(control, { force: true }); steps.push('control file removed'); } else steps.push('control file already absent');
+    // THE LINK CUT IS A SEPARATE CONTROL (Aster 0a370861, 1; Orion 580d0167). Removing the frame control releases no link.
+    // A relay with no link control file cuts nothing, so removing the file IS the release; the restart below ends any cut still held in memory.
+    const linkControl = snap.linkControl || join(dir, 'link-control.json');
+    if (existsSync(linkControl)) { rmSync(linkControl, { force: true }); steps.push('link-cut control file removed'); } else steps.push('link-cut control file already absent');
+    if (existsSync(control) || existsSync(linkControl)) { ok = false; steps.push('VERIFY FAILED: a control file is still present'); }
     const bad = validRecord(snap);
     if (bad) throw new Error(`the record is not usable: ${bad}. Nothing was stopped, started or verified`);
     // 2 probes of THIS run stopped. A probe is started with the run id on its command line.

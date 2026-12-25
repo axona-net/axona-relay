@@ -324,3 +324,54 @@ publisher, reader and root-census drivers for testnet. Nothing here has touched 
    scored, and the sheet goes on.
 
 `test-controller.mjs` is 8 checks; `test-controller-sim.mjs` 4, three times after the fix.
+
+## Revision 2 of the controller (Aster 0a370861 RETURN; Orion 580d0167), 2026-12-25
+
+Aster returned `31710b4` with four groups of defects, each read in the source and true.
+Her fake-clock cases found in one pass what eight hand-written checks had not, because
+those checks walked the paths their author had in mind. So the controller now states its
+rules, and its test attacks them with drivers that misbehave at random.
+
+**The rules** (`controller.mjs` header): R1 no effect after a stop, and a stop is asked
+before every effect. R2 both controls are gone on every exit: one `finally` clears the
+frame control and the link cut, and a release counts only when acknowledged; a failed
+clean-up makes the run `cleanup-failed` and ends the sheet. R3 an outcome is not a pass:
+`gateOf()` lists fifteen pieces of evidence and a gate needs every one. R4 unknown is
+unproven. R5 one root means one root that stays through the settle and the clean
+interval.
+
+**What changed for the drivers:** `roots()` returns `{ id, side }`; `linkRelease()`
+returns `{ acknowledged, assisted }`; `evidence()` returns rows with `complete` and
+`problems`; `suspect()` is asked after the acknowledged release, for the whole cut;
+`edgeRestored()` and `expectedRoot()`; `betweenRuns()` is required; the empty run uses
+`seatEachSide()` and never the writer; a run marked `readback` ends the sheet after it.
+Release to first edge and edge to stable root are separate times. `worstCaseMs()` counts
+setup, cut, edge budget, root budget, settle, clean, probes and clean-up.
+
+**Preflight** now needs six DISTINCT relays that are the record's six slots, each with a
+live process of the expected build, the fault switch, the observation log, and a link
+cut attached to a mesh that has acknowledged its control, plus each health check by name.
+
+- `test-controller-invariants.mjs`: 7 checks. Check 1 runs 3,000 seeded runs with
+  throws, stops, unacknowledged releases, failed clean-ups, flapping roots, incomplete
+  logs and suspect checks that cannot answer, and checks the five rules on each. Checks
+  2 to 7 are the reviewers' named cases as fixed regressions.
+- `test-controller.mjs` is RETIRED: its seven cases are covered by checks 2 to 7.
+- `test-controller-sim.mjs`: 4 checks, ported. A sim run now FAILS its gate on exactly
+  one item, the unassisted return, so a sim result can never open the way to testnet.
+  The fresh reader is drawn farther from the topic than the root: a random id closer
+  than the root would be the topic's terminal node and take a root of its own.
+- `testnet-drivers.mjs`: unparseable observation or relay-log rows fail `complete`;
+  the stop check requires health by name and refuses an empty list or an empty manifest.
+  `test-testnet-drivers.mjs` 10.
+- `rollback.mjs`: the restore removes BOTH control files and reports each.
+  `test-rollback.mjs` 11.
+
+All twelve suites: fault-switch 16, probe 11, rollback 11, score 9, two-roots-sim 5,
+link-cut 4, link-cut-peers 4, link-cut-control 5, confinement 5, testnet-drivers 10,
+controller-invariants 7, controller-sim 4.
+
+NOT built: the glue to real relay files and probes; the testnet publisher, reader and
+root-census drivers; a watchdog that clears the link cut on a relay that is still
+running (today the restore removes the file and restarts the relays). Nothing here has
+touched testnet.

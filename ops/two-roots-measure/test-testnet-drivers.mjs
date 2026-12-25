@@ -39,7 +39,7 @@ check('2 NOTHING MISSING IS SILENT: a file that does not exist, a relay with no 
 }
 // DRIVER 3
 const world = (o = {}) => { const w = { t: 0, start: { 11: 'Thu Dec 24 12:00:00 2026', 12: 'Thu Dec 24 12:00:01 2026' }, health: [{ name: 'testnet-b1', code: 200 }, { name: 'testnet-b2', code: 200 }], load: 8, zero: 0, stop: false, ...o }; return w; };
-const mk = (w) => makeStopCheck({ manifest: [{ slot: 'b1-1', pid: 11, startedAt: 'Thu Dec 24 12:00:00 2026' }, { slot: 'b1-2', pid: 12, startedAt: 'Thu Dec 24 12:00:01 2026' }], startOf: (pid) => w.start[pid] ?? null, health: () => { if (w.healthThrows) throw new Error('timeout'); return w.health; }, load: () => w.load, zeroRootMs: () => w.zero, userStop: () => w.stop, now: () => w.t, sheetStartedAt: 0 });
+const mk = (w) => makeStopCheck({ manifest: [{ slot: 'b1-1', pid: 11, startedAt: 'Thu Dec 24 12:00:00 2026' }, { slot: 'b1-2', pid: 12, startedAt: 'Thu Dec 24 12:00:01 2026' }], startOf: (pid) => w.start[pid] ?? null, health: () => { if (w.healthThrows) throw new Error('timeout'); return w.health; }, requireHealth: ['testnet-b1', 'testnet-b2'], load: () => w.load, zeroRootMs: () => w.zero, userStop: () => w.stop, now: () => w.t, sheetStartedAt: 0 });
 {
   const w = world(), c = mk(w); const quiet = await c();
   delete w.start[12]; const gone = await c(); w.start[12] = 'Thu Dec 24 13:30:00 2026'; const reused = await c();
@@ -69,6 +69,17 @@ const mk = (w) => makeStopCheck({ manifest: [{ slot: 'b1-1', pid: 11, startedAt:
   const rows = [{ at: 100, action: 'cut', via: 'poll' }, { at: 5000, action: 'cut', via: 'bind', relay: 'b1-1' }, { at: 5001, action: 'cut', via: 'bind', relay: 'b2-1' }, { at: 70_000, action: 'cut', via: 'bind' }, { at: 6000, action: 'door', what: 'dial-refused', via: 'bind' }, { action: 'cut', via: 'bind' }];
   check('9 RE-BINDS INSIDE THE HOLD ARE COUNTED, AND ONLY THOSE: of six link-cut rows, the two cuts made at a bind inside the 60 s hold count. The cut made by the poll, the bind after the hold, a door row and a row with no time do not',
     countRebindsInHold(rows, 0, 60_000) === 2 && countRebindsInHold(rows, 0, 4000) === 0 && countRebindsInHold([], 0, 60_000) === 0, String(countRebindsInHold(rows, 0, 60_000)));
+}
+{ // 10 Aster 0a370861 point 3
+  const mixed = readRunRows({ relays: [rel('b1-1')], read, from: T0, to: T0 + 60_000 });   // b1-1.obs holds three valid rows and the line `not json at all`
+  const w = world(), c = mk(w); w.health = []; const empty = await c(); w.health = [{ name: 'testnet-b1', code: 200 }]; const partial = await c(); w.health = null; const none = await c();
+  let noNames = null, noManifest = null;
+  try { makeStopCheck({ manifest: [{ slot: 'a', pid: 1, startedAt: 'x' }], startOf: () => 'x', health: () => [], requireHealth: [], load: () => 1 }); } catch (e) { noNames = e.message; }
+  try { makeStopCheck({ manifest: [], startOf: () => 'x', health: () => [], requireHealth: ['b'], load: () => 1 }); } catch (e) { noManifest = e.message; }
+  check('10 EVIDENCE GAPS AND EMPTY ANSWERS ARE FAILURES (Aster 0a370861, 3): a valid observation row beside a line that is not JSON is NOT complete, and the bad line is counted and named. An EMPTY health list stops the sheet; so does one of the two named results missing, and a health driver that returns no list. A stop check built with no health named, or with an empty manifest, is refused at construction',
+    mixed.complete === false && mixed.problems.includes('b1-1 observation log: 1 line(s) did not parse') && mixed.sources['b1-1'].n === 3
+    && empty === 'bridge testnet-b1 health gave no result' && partial === 'bridge testnet-b2 health gave no result' && none === 'bridge health returned no list' && /requireHealth/.test(noNames || '') && /manifest/.test(noManifest || ''),
+    JSON.stringify({ mixed: [mixed.complete, mixed.problems], empty, partial, none, noNames, noManifest }));
 }
 console.log(`\ntest-testnet-drivers: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -89,40 +89,51 @@ const d = {
     await wait(200); await S.B[2].peer.pub(S.desc, { key: `${run.id}:B1` }, { signWith: author }); await wait(300);
     return { keys: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`, `${run.id}:B1`] };
   },
-  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => p.hex.slice(0, 10)),
-  linkRelease: async () => { await link(S.A[0], S.B[0]); return { assisted: true }; },   // the sim restores the one link itself: ASSISTED
-  rows: async () => raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t),
-  faultRows: async () => sw.rows().slice(n0),
+  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => ({ id: p.hex.slice(0, 10), side: S.A.includes(p) ? 'A' : 'B' })),
+  // the sim restores the one link itself: ASSISTED. The release is acknowledged because this process made it.
+  linkRelease: async () => { if (S && !S.A[0].node.synaptome.has(S.B[0].big)) await link(S.A[0], S.B[0]); return { acknowledged: true, assisted: true }; },
+  edgeRestored: async () => S.A[0].node.synaptome.has(S.B[0].big) && S.B[0].node.synaptome.has(S.A[0].big),
+  expectedRoot: async () => S.B[0].hex.slice(0, 10),                 // the closest of the six to the topic
+  seatEachSide: async () => { await S.A[2].peer.sub(S.desc, () => {}, {}); await S.B[2].peer.sub(S.desc, () => {}, {}); await wait(300); return {}; },
+  suspect: async () => ({ known: true, rebinds: 0, unbound: 0, paths: 0 }),   // in-memory transport: there is no handle to re-bind and the links are the ones this file made
+  betweenRuns: async () => null,
+  evidence: async () => ({ complete: true, problems: [], rows: raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t), faultRows: sw.rows().slice(n0) }),
   reconcile: async (run, expected) => {                               // a peer that did not exist until now, reading from the start
-    const fresh = await makePeer(100 + extra.length); extra.push(fresh);
+    // The reader's id is random. One that falls CLOSER to the topic than the root would be the topic's terminal node and could
+    // take a root of its own: a different experiment. Draw until the reader is farther than the closest of the six.
+    let fresh = null;
+    for (let tries = 0; tries < 40 && !fresh; tries++) { const c = await makePeer(100 + extra.length + tries * 7); if ((c.big ^ S.T) > (S.B[0].big ^ S.T)) fresh = c; else { try { await c.peer.stop(); } catch { /* */ } } }
+    if (!fresh) throw new Error('no reader id farther than the root in 40 draws');
+    extra.push(fresh);
     await link(fresh, S.A[1]); await link(fresh, S.A[2]);
     const got = new Map(); await fresh.peer.sub(S.desc, (env) => { const k = env?.message?.key; got.set(k, (got.get(k) || 0) + 1); }, { since: 'all' }); await wait(2500);
     for (const q of [S.A[1], S.A[2]]) await unlink(fresh, q);        // the reader must not stay as a path between the groups of the next run
     try { await fresh.peer.stop(); } catch { /* */ }
     const missing = expected.filter((k) => !got.has(k)), dup = [...got].filter(([, c]) => c > 1).map(([k]) => k), unexpected = [...got.keys()].filter((k) => !expected.includes(k));
-    return { expected: expected.length, received: got.size, missing, duplicated: dup, unexpected, clean: missing.length === 0 && dup.length === 0 && unexpected.length === 0 };
+    const clean = missing.length === 0 && dup.length === 0 && unexpected.length === 0;
+    return { expected: expected.length, received: got.size, missing, duplicated: dup, unexpected, clean, exactUnion: missing.length === 0 && unexpected.length === 0, freshReplayFull: clean };
   },
   stopCheck: async () => null,
 };
 
 console.log('test-controller-sim: the run controller over six real kernel peers (in-memory transport; no socket, no bridge, no relay)');
 const sheet = { wallBudgetMs: 240_000, runs: [
-  { id: '0', kind: 'check', gate: true, fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000 },
+  { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000 },
   { id: '1', kind: 'delay-200', fault: { dropPct: 0, delayMs: 200 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000 },
   { id: '2', kind: 'erase-all', fault: { dropPct: 100, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 15_000, settleMs: 2000, cleanMs: 1000 },
 ] };
 const out = await runSheet(sheet, d, { pre: { ok: true, problems: [] } });   // preflight is the relays'; the sim has no relay to ask (test-controller.mjs covers it)
 const [r0, r1, r2] = out.runs;
-const brief = (r) => r && ({ outcome: r.outcome, roots: r.rootsUnderCut, ms: r.toOneRootMs, assisted: r.assisted, rounds: r.summary && { n: r.rounds.length, completed: r.summary.completed, underFault: r.completedUnderFault, afterFault: r.completedAfterFault }, discarded: r.discardedAtRemoval, fault: r.fault && { delay: r.fault.delay?.frames, erasure: r.fault.erasure?.frames }, replica: r.replicaFrames, sync: r.syncFrames, rec: r.reconcile });
+const brief = (r) => r && ({ outcome: r.outcome, roots: r.rootsUnderCut, ms: r.edgeToRootMs, assisted: r.assisted, rounds: r.summary && { n: r.rounds.length, completed: r.summary.completed, underFault: r.completedUnderFault, afterFault: r.completedAfterFault }, discarded: r.discardedAtRemoval, fault: r.fault && { delay: r.fault.delay?.frames, erasure: r.fault.erasure?.frames }, replica: r.replicaFrames, sync: r.syncFrames, rec: r.reconcile });
 check('1 THE SHEET RUNS TO ITS END: three runs, each on its own topic, each starting with a LINK cut that held, each reading TWO roots under the cut before the link is restored. The link restoration is the sim\'s own act and every run is marked ASSISTED',
   out.ended === 'complete' && out.runs.length === 3 && out.runs.every((r) => r.rootsUnderCut === 2 && r.assisted === true && r.steps.some((s) => s.name === 'cut held')) && new Set(out.runs.map((r) => r.topic)).size === 3, JSON.stringify({ ended: out.ended, runs: out.runs.map(brief) }));
-check('2 RUN 0, NO FAULT: one root inside the budget with the kernel\'s own root check on its own clock; the scorer finds this topic\'s round complete; nothing delayed, nothing erased; a peer that did not exist until then reads all four expected keys, each once, and nothing else',
-  r0?.outcome === 'converged' && r0.toOneRootMs > 0 && r0.summary.completed >= 1 && (r0.fault.delay?.frames || 0) === 0 && (r0.fault.erasure?.frames || 0) === 0 && r0.reconcile.clean === true && r0.reconcile.received === 4, JSON.stringify(brief(r0)));
+check('2 RUN 0, NO FAULT: one root inside the budget with the kernel\'s own root check on its own clock; the scorer finds this topic\'s round complete; nothing delayed, nothing erased; a peer that did not exist until then reads all four expected keys, each once, and nothing else. The single root is the expected one and STAYS through the settle and the clean interval. Its GATE fails on exactly one item, the unassisted return, because this sim restores the link itself: a sim run can never open the way to a testnet run',
+  r0?.outcome === 'converged' && r0.edgeToRootMs > 0 && r0.stable === true && r0.expectedRootOk === true && r0.usable === true && r0.gate.ok === false && r0.gate.missing.length === 1 && r0.gate.missing[0].includes('unassisted') && r0.summary.completed >= 1 && (r0.fault.delay?.frames || 0) === 0 && (r0.fault.erasure?.frames || 0) === 0 && r0.reconcile.clean === true && r0.reconcile.received === 4, JSON.stringify(brief(r0)));
 check('3 RUN 1, 200 ms ON EVERY HAND-OVER FRAME: still one root, and the round COMPLETES UNDER THE FAULT: the control stays on for 2 s after one root is read, and no frame is discarded when it is removed; the fault summary counts DELAYED frames and no erased ones; the reader is clean. Delay and erasure are separate lines of the report',
   r1?.outcome === 'converged' && r1.completedUnderFault >= 1 && r1.discardedAtRemoval === 0 && (r1.fault.delay?.frames || 0) >= 1 && (r1.fault.erasure?.frames || 0) === 0 && r1.reconcile.clean === true, JSON.stringify(brief(r1)));
 check('4 RUN 2, EVERY HAND-OVER FRAME ERASED: the run ends as TIMEOUT at its 15 s budget with no time to one root, and it is still scored: erased frames counted, no delayed ones, and NO round completed under the fault (a round that completes after the control is removed is counted apart and printed below). The control is gone when the sheet ends',
-  r2?.outcome === 'timeout' && r2.toOneRootMs === null && (r2.fault.erasure?.frames || 0) >= 1 && (r2.fault.delay?.frames || 0) === 0 && r2.completedUnderFault === 0 && !existsSync(control), JSON.stringify(brief(r2)));
-for (const r of out.runs) console.log(`     observed run ${r.id} (${r.kind}): ${r.outcome}; to one root ${r.toOneRootMs} ms (assisted, in-process); rounds ${r.rounds?.length} (completed under the fault ${r.completedUnderFault}, after it ${r.completedAfterFault}; discarded at removal ${r.discardedAtRemoval}); delayed ${r.fault?.delay?.frames ?? 0}, erased ${r.fault?.erasure?.frames ?? 0}; replica frames ${r.replicaFrames}, ordinary sync frames ${r.syncFrames}; reader ${JSON.stringify(r.reconcile)}`);
+  r2?.outcome === 'timeout' && r2.edgeToRootMs == null && r2.timeoutAt === 'no single root' && (r2.fault.erasure?.frames || 0) >= 1 && (r2.fault.delay?.frames || 0) === 0 && r2.completedUnderFault === 0 && !existsSync(control), JSON.stringify(brief(r2)));
+for (const r of out.runs) console.log(`     observed run ${r.id} (${r.kind}): ${r.outcome}; to one root ${r.edgeToRootMs} ms (assisted, in-process); rounds ${r.rounds?.length} (completed under the fault ${r.completedUnderFault}, after it ${r.completedAfterFault}; discarded at removal ${r.discardedAtRemoval}); delayed ${r.fault?.delay?.frames ?? 0}, erased ${r.fault?.erasure?.frames ?? 0}; replica frames ${r.replicaFrames}, ordinary sync frames ${r.syncFrames}; reader ${JSON.stringify(r.reconcile)}`);
 sw.stop(); rmSync(dir, { recursive: true, force: true });
 for (const p of [...raw, ...extra]) { try { await p.peer.stop(); } catch { /* */ } }
 console.log(`\ntest-controller-sim: ${passed} passed, ${failed} failed`);

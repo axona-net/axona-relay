@@ -56,11 +56,12 @@ const SNAP = ['snapshot', state, '--test-cwd', test, '--url', url, '--cmd', `tes
   // a record written by hand with no relays and no checks: the old script VERIFIED this
   writeFileSync(join(empty, 'snapshot.json'), JSON.stringify({ runId: 'a'.repeat(24), at: Date.now(), relays: [], control: join(empty, 'control.json'), probes: join(empty, 'probes'), verify: { urls: [], commands: [] } }));
   writeFileSync(join(empty, 'control.json'), '{"enabled":true}');
+  writeFileSync(join(empty, 'link-control.json'), '{"enabled":true,"cutNodes":[]}');   // BOTH controls are on: the frame fault and the link cut
   const r = await runAsync(['restore', empty, '--by', 'controller']);
   const res = JSON.parse(readFileSync(join(empty, 'result.json'), 'utf8'));
   const a = run(['arm', empty, '600']); const d = run(['disarm', empty]);
-  check('0 WHAT IS NOT A RECORD: a snapshot of zero relays, of five, of six names over five processes, or with no health url and service command is REFUSED and writes nothing. A record with no relays and no checks does not verify: the restore removes the control file, then FAILS and says nothing was verified; arm and disarm both refuse on it',
-    none.code === 1 && five.code === 1 && twice.code === 1 && noCheck.code === 1 && wrote === false && r.code === 1 && res.ok === false && res.steps[0] === 'control file removed' && res.steps.some((x) => x.includes('not usable')) && !existsSync(join(empty, 'control.json')) && a.code === 1 && d.code === 1 && !existsSync(join(empty, 'watchdog.json')),
+  check('0 WHAT IS NOT A RECORD: a snapshot of zero relays, of five, of six names over five processes, or with no health url and service command is REFUSED and writes nothing. A record with no relays and no checks does not verify: the restore removes BOTH control files (one for the frame fault and one for the link cut, each reported as its own step), then FAILS and says nothing was verified; arm and disarm both refuse on it',
+    none.code === 1 && five.code === 1 && twice.code === 1 && noCheck.code === 1 && wrote === false && r.code === 1 && res.ok === false && res.steps[0] === 'control file removed' && res.steps[1] === 'link-cut control file removed' && res.steps.some((x) => x.includes('not usable')) && !existsSync(join(empty, 'control.json')) && !existsSync(join(empty, 'link-control.json')) && a.code === 1 && d.code === 1 && !existsSync(join(empty, 'watchdog.json')),
     JSON.stringify({ none: none.code, five: five.code, twice: twice.code, noCheck: noCheck.code, wrote, r: r.code, steps: res.steps, a: a.code, d: d.code }));
 }
 const s = run(SNAP);

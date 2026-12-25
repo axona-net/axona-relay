@@ -30,9 +30,12 @@ export function readRunRows({ relays, read, from = -Infinity, to = Infinity, sta
   const inRun = (t) => Number.isFinite(t) && t >= from && t <= to;
   for (const r of relays) {
     const obsText = get(r, 'obsPath', 'observation log'), logText = get(r, 'logPath', 'relay log');
+    // parseObsLog skips what it cannot read. Here every non-empty line must be a row with a time and an event, or it is counted.
+    if (obsText !== null) { let bad = 0; for (const l of String(obsText).split('\n')) { if (!l.trim()) continue; let o = null; try { o = JSON.parse(l); } catch { o = null; } if (!o || !Number.isFinite(o.obsAt) || typeof o.ev !== 'string') bad++; } if (bad) problems.push(`${r.name} observation log: ${bad} line(s) did not parse`); }
     const obs = obsText === null ? [] : parseObsLog(obsText, r.name).filter((x) => inRun(x.t));
     // the whole-second stamp of a relay log row can sit up to 1 s before the run's first millisecond
     const log = logText === null ? [] : parseRelayLog(logText, r.name, stampOffsetMin).filter((x) => x.t >= from - 1000 && x.t <= to);
+    if (logText !== null) { const stamped = String(logText).split('\n').filter((l) => /^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] (?:pubsub:)?[a-z0-9-]+ \{/.test(l)).length; const parsed = parseRelayLog(logText, r.name, stampOffsetMin).length; if (stamped !== parsed) problems.push(`${r.name} relay log: ${stamped - parsed} row(s) with a stamp did not parse`); }
     if (obs.length) { rows.push(...obs); sources[r.name] = { kernelRows: 'observation', n: obs.length, relayLogRows: log.length }; }
     else if (log.length) { rows.push(...log); sources[r.name] = { kernelRows: 'log-stamp', n: log.length, relayLogRows: log.length }; problems.push(`${r.name}: no observation rows in the run; times fall back to the relay log's whole seconds`); }
     else { sources[r.name] = { kernelRows: 'none', n: 0, relayLogRows: 0 }; problems.push(`${r.name}: NO kernel rows in the run from either log`); }
@@ -48,12 +51,17 @@ export function readRunRows({ relays, read, from = -Infinity, to = Infinity, sta
  * manifest: [{ slot, pid, startedAt }]; startOf(pid) -> start-time string or null;
  * health() -> [{ name, code }]; load() -> 1-minute load; zeroRootMs() -> longest open zero-root interval on a probe topic.
  */
-export function makeStopCheck({ manifest, startOf, health, load, zeroRootMs = () => 0, userStop = () => false, now = () => Date.now(), sheetStartedAt = now(), loadLimit = 60, loadForMs = 120_000, zeroRootLimitMs = 300_000, sheetLimitMs = 3_600_000 }) {
+export function makeStopCheck({ manifest, startOf, health, requireHealth, load, zeroRootMs = () => 0, userStop = () => false, now = () => Date.now(), sheetStartedAt = now(), loadLimit = 60, loadForMs = 120_000, zeroRootLimitMs = 300_000, sheetLimitMs = 3_600_000 }) {
+  // A stop check that cannot fail is not a check: the health results REQUIRED are named, and an empty manifest is refused.
+  if (!Array.isArray(requireHealth) || requireHealth.length === 0) throw new Error('makeStopCheck: requireHealth must name at least one health check');
+  if (!Array.isArray(manifest) || manifest.length === 0) throw new Error('makeStopCheck: the manifest names no relay');
   let loadHighSince = null;
   return async () => {
     if (await userStop()) return 'David said stop';
     for (const m of manifest) { const s = await startOf(m.pid); if (s === null) return `relay ${m.slot} exited (pid ${m.pid} is gone)`; if (s !== m.startedAt) return `relay ${m.slot} exited (pid ${m.pid} now belongs to another process)`; }
     let hs; try { hs = await health(); } catch (e) { return `bridge health could not be read (${String(e?.message || e)})`; }
+    if (!Array.isArray(hs)) return 'bridge health returned no list';
+    for (const name of requireHealth) { const h = hs.find((x) => x?.name === name); if (!h) return `bridge ${name} health gave no result`; if (h.code !== 200) return `bridge ${name} health is ${h.code}, not 200`; }
     for (const h of hs) if (h.code !== 200) return `bridge ${h.name} health is ${h.code}, not 200`;
     const l = await load();
     if (!Number.isFinite(l)) return 'this Mac\'s load could not be read';
