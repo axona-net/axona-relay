@@ -116,8 +116,10 @@ export function preflight({ relays = [], statusOf, linkStatusOf, nodeIdOf, recor
     else { if (watchdog.runId !== record.runId) problems.push('watchdog belongs to another run'); if (!alive(watchdog.pid)) problems.push('watchdog is not running'); }
   }
   if (expectBuild === null) problems.push('no build is named for the relays under test');
-  const lcOk = !!linkControl && isId(linkControl.path) && isId(linkControl.digest) && isId(linkControl.challenge);
-  if (!lcOk) problems.push('no disabled link control is named for this preflight (path, digest, challenge)');   // R11
+  // R11. One control for all six, or a function of the relay's name: the cut is ONE FILE PER SIDE (run-files.mjs), so each relay
+  // is held to the path and digest of its own side's file.
+  const lcFor = (n) => (typeof linkControl === 'function' ? linkControl(n) : linkControl), lcGood = (c) => !!c && isId(c.path) && isId(c.digest) && isId(c.challenge);
+  if (!linkControl || (typeof linkControl !== 'function' && !lcGood(linkControl))) problems.push('no disabled link control is named for this preflight (path, digest, challenge)');
   // R7: the manifest is the record of which process was started in which slot for THIS run.
   if (!manifest || typeof manifest.slots !== 'object' || manifest.slots === null) problems.push('no manifest of the processes under test');
   else if (runId !== null && manifest.runId !== runId) problems.push('the manifest belongs to another run');
@@ -161,16 +163,17 @@ export function preflight({ relays = [], statusOf, linkStatusOf, nodeIdOf, recor
       if (!Number.isFinite(l.ackAt)) problems.push(`${n}: link-cut acknowledgement carries no time`);
       else if (now() - l.ackAt > maxStatusAgeMs || l.ackAt > now()) problems.push(`${n}: link-cut acknowledgement is stale (${Math.round((now() - l.ackAt) / 1000)} s old)`);
       // R11: what the link cut READ. "Nothing is cut" is its fail-safe; "a disabled control was read" is a separate fact.
-      const c = l.control;
+      const c = l.control, lc = lcFor(n), lcOk = lcGood(lc);
+      if (typeof linkControl === 'function' && !lcOk) problems.push(`${n}: no disabled link control is named for it`);
       if (!c || c.read !== 'valid') problems.push(`${n}: link cut has not read a valid control file (${c?.read ?? 'nothing reported'})`);
       else {
         if (c.enabled !== false) problems.push(`${n}: the link control it read is not disabled`);
         if (c.cutNodes !== 0) problems.push(`${n}: the link control it read cuts ${c.cutNodes ?? 'an unknown number of'} node(s)`);
         if (!(c.mtime > 0)) problems.push(`${n}: the link control it read carries no file time`);
         if (runId !== null && c.runId !== runId) problems.push(`${n}: the link control it read is of another run`);
-        if (lcOk && c.path !== linkControl.path) problems.push(`${n}: it reads a link control at another path`);
-        if (lcOk && c.digest !== linkControl.digest) problems.push(`${n}: the link control it read is not the one named (digest differs)`);
-        if (lcOk && c.challenge !== linkControl.challenge) problems.push(`${n}: it has not answered this preflight's challenge`);
+        if (lcOk && c.path !== lc.path) problems.push(`${n}: it reads a link control at another path`);
+        if (lcOk && c.digest !== lc.digest) problems.push(`${n}: the link control it read is not the one named (digest differs)`);
+        if (lcOk && c.challenge !== lc.challenge) problems.push(`${n}: it has not answered this preflight's challenge`);
       }
       if (l.cutNodes !== undefined && l.cutNodes !== 0) problems.push(`${n}: link cut reports ${l.cutNodes} node(s) cut`);
     }

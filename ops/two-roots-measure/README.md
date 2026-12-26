@@ -512,3 +512,28 @@ poll. A sim may redraw its sides per topic; real mode freezes them.
 
 Mutants: 13 of the new rules. Two survived a first pass (a one-character round id that the
 map does name; the clearance line for the run's own clean-up) and each got a case.
+
+## Testnet piece (a), first half: the run's files and the link drivers (`run-files.mjs`), 2026-12-26
+
+Local only. Nothing here starts, stops or signals a process, and every touch of the disk
+is handed in. The file contract is the header of `run-files.mjs`: one run directory, a
+manifest (pid, start, side per slot, NEVER a node id), two link-control files, one
+frame-control file, and per slot two status files and three logs. `relayEnv` gives the
+environment names one relay is started with.
+
+FOUND WHILE WRITING IT: the cut cannot be one file. A relay cuts every node id its control
+names and knows nothing of sides, so one shared list would cut each side from itself. The
+cut is ONE FILE PER SIDE: side A's relays read a file naming side B's three ids, and the
+reverse. Preflight now takes a link control per relay for that reason.
+
+An acknowledgement is six status files, each saying its relay read ITS side's control as
+written (digest, path, valid, enabled, count, run id) at or after the write. Five is not
+six. A cut asked with a token that is no longer live writes neither file.
+
+- `test-run-files.mjs`: 6 checks on a real temp directory, with six real
+  `createLinkCutControl` readers standing in for the relays, and the controller's own
+  `preflight` run over the status files they write.
+
+NOT YET: the frame-control half. `fault-switch.mjs` writes its status once, at install, and
+does not report what it read afterwards, so a removal cannot be acknowledged from a file
+today. It needs the change the link cut got in revision 4.
