@@ -3,14 +3,14 @@
 // Each case marked [A] passed preflight or passed its gate on b5a31db. Fake world; no kernel, no network, no process.
 //   node ops/two-roots-measure/test-controller-r3.mjs
 //   CONTROLLER=./some-other-controller.mjs node ... runs the same cases against another revision
-import { world, RUN, A_ID, B_ID } from './test-world.mjs';
-const { preflight, runOne, runSheet, gateOf, worstCaseMs } = await import(process.env.CONTROLLER || './controller.mjs');
+import { world, RUN, A_ID, B_ID, ROSTER, PRE } from './test-world.mjs';
+const { preflight, runOne, runSheet, gateOf, worstCaseMs, RUN0, SHEET0, baselineDigest } = await import(process.env.CONTROLLER || './controller.mjs');
 
 let passed = 0, failed = 0; const red = [];
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); if (ok) passed++; else { failed++; red.push(label.split(' ')[0]); } };
 const J = JSON.stringify;
-const one = async (o, run = RUN, opts = {}) => { const x = world(o); let rep = null, threw = null; try { rep = await runOne(run, x.d, { now: x.now, mono: x.now, sleep: x.sleep, ...opts }); } catch (e) { threw = String(e?.message || e); } return { ...x, rep: rep ?? { outcome: 'THREW ' + threw, gate: { ok: false, missing: [] } } }; };
-const sheetOf = async (o, sheet, opts = {}) => { const x = world(o); const out = await runSheet(sheet, x.d, { now: x.now, mono: x.now, sleep: x.sleep, pre: { ok: true, problems: [], runId: 'r'.repeat(24) }, ...opts }); return { ...x, out }; };
+const one = async (o, run = RUN, opts = {}) => { const x = world(o); let rep = null, threw = null; try { rep = await runOne(run, x.d, { now: x.now, mono: x.now, sleep: x.sleep, roster: ROSTER, ...opts }); } catch (e) { threw = String(e?.message || e); } return { ...x, rep: rep ?? { outcome: 'THREW ' + threw, gate: { ok: false, missing: [] } } }; };
+const sheetOf = async (o, sheet, opts = {}) => { const x = world(o); const out = await runSheet(sheet, x.d, { now: x.now, mono: x.now, sleep: x.sleep, pre: PRE, ...opts }); return { ...x, out }; };
 const names = (gate) => (gate?.missing || []).join(' | ');
 const effects = (w) => w.log.filter((n) => !['stopCheck', 'betweenRuns', 'clearControl', 'linkRelease'].includes(n));
 
@@ -20,10 +20,11 @@ console.log('test-controller-r3: the cases returned on revision 2, as regression
 const R = ['b1-1', 'b1-2', 'b1-3', 'b2-1', 'b2-2', 'b2-3']; const RID = 'r'.repeat(24), NOW = 1_000_000;
 const record = { runId: RID, relays: R.map((n) => ({ name: n })), verify: { urls: ['u'], commands: ['c'] } };
 const pidOf = (n) => 100 + R.indexOf(n);
-const manifest = { runId: RID, slots: Object.fromEntries(R.map((n) => [n, { pid: pidOf(n), start: 'S' + pidOf(n) }])) };
+const manifest = { runId: RID, slots: Object.fromEntries(R.map((n) => [n, { pid: pidOf(n), start: 'S' + pidOf(n), side: n.startsWith('b1') ? 'A' : 'B' }])) };
 const st = (n) => ({ installed: true, observationLog: true, pid: pidOf(n), startedAt: 'S' + pidOf(n), build: 'abc', slot: n, runId: RID });
-const ln = (n) => ({ installed: true, meshes: 1, controlAck: true, pid: pidOf(n), startedAt: 'S' + pidOf(n), build: 'abc', slot: n, runId: RID, ackAt: NOW - 5_000 });
-const base = { relays: R, record, manifest, nodeIdOf: (n) => '89' + String(R.indexOf(n)).repeat(8) + 'ffff', watchdog: { runId: RID, pid: 7 }, alive: (p) => p === 7, startOf: (p) => (p >= 100 ? 'S' + p : null), statusOf: st, linkStatusOf: ln, health: [{ name: 'b1', code: 200 }, { name: 'b2', code: 200 }], requireHealth: ['b1', 'b2'], expectBuild: 'abc', now: () => NOW };
+const ln = (n) => ({ installed: true, meshes: 1, controlAck: true, pid: pidOf(n), startedAt: 'S' + pidOf(n), build: 'abc', slot: n, runId: RID, ackAt: NOW - 5_000, cutNodes: 0, control: { read: 'valid', enabled: false, cutNodes: 0, mtime: NOW - 6_000, runId: RID, path: '/run/link-control.json', digest: 'd'.repeat(64), challenge: 'ch-1' } });
+const idOf = (n) => ROSTER.find((r) => r.name === n).id;
+const base = { relays: R, record, manifest, linkControl: { path: '/run/link-control.json', digest: 'd'.repeat(64), challenge: 'ch-1' }, nodeIdOf: idOf, watchdog: { runId: RID, pid: 7 }, alive: (p) => p === 7, startOf: (p) => (p >= 100 ? 'S' + p : null), statusOf: st, linkStatusOf: ln, health: [{ name: 'b1', code: 200 }, { name: 'b2', code: 200 }], requireHealth: ['b1', 'b2'], expectBuild: 'abc', now: () => NOW };
 const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.ok === false && p.problems.some((x) => x.includes(word)); };
 {
   const good = preflight(base);
@@ -42,7 +43,7 @@ const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.
     refuses({ manifest: undefined }, 'no manifest') && refuses({ manifest: { ...manifest, runId: 'q'.repeat(24) } }, 'manifest belongs to another run') && refuses({ manifest: { runId: RID, slots: { ...manifest.slots, 'b2-3': undefined } } }, 'no process recorded')
     && refuses({ startOf: (p) => (p === 103 ? 'other' : p >= 100 ? 'S' + p : null) }, 'another process') && refuses({ expectBuild: null }, 'no build is named'), '');
   check('P4b SIX NODE IDS, SIX DIFFERENT 10-HEX PREFIXES (Orion e9310bbe): the two-way test matches frames by the first 10 hex of a node id, so preflight refuses two relays whose ids share that prefix, a relay with no node id, and a run given no node id source at all',
-    refuses({ nodeIdOf: (n) => (n === 'b2-3' ? '8900000000aaaa' : '89' + String(R.indexOf(n)).repeat(8) + 'ffff') }, 'shares its first 10 hex with b1-1') && refuses({ nodeIdOf: (n) => (n === 'b1-2' ? null : '89' + String(R.indexOf(n)).repeat(8) + 'ffff') }, 'b1-2: no node id') && refuses({ nodeIdOf: undefined }, 'no node id'), JSON.stringify(preflight({ ...base, nodeIdOf: undefined }).problems.slice(0, 2)));
+    refuses({ nodeIdOf: (n) => (n === 'b2-3' ? idOf('b1-1').slice(0, 10) + 'c'.repeat(56) : idOf(n)) }, 'shares its first 10 hex with b1-1') && refuses({ nodeIdOf: (n) => (n === 'b1-2' ? null : idOf(n)) }, 'b1-2: no node id') && refuses({ nodeIdOf: undefined }, 'no node id'), JSON.stringify(preflight({ ...base, nodeIdOf: undefined }).problems.slice(0, 2)));
 }
 
 // ── THE STATUS FILES CAN CARRY WHAT PREFLIGHT ASKS (the two preloads, run as a relay would run them, in an empty directory) ──
@@ -91,17 +92,17 @@ const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.
 }
 
 // ── AUTHORITY AND CLEAN-UP (Aster 51e2b276 item 3) ──
-const R0 = { ...RUN, gate: true, readback: true }, APPROVAL = { run: '0', runId: RID, by: 'David' };
+const R0 = { ...RUN0 }, APPROVAL = { run: '0', runId: RID, by: 'David', baseline: baselineDigest(PRE) };
 {
   const two = await sheetOf({}, { runs: [RUN, { ...RUN, id: '1' }], wallBudgetMs: 1e12 });
   const bare = await sheetOf({}, { runs: [RUN], wallBudgetMs: 1e12, approval: APPROVAL });
-  const unapproved = await sheetOf({}, { runs: [R0], wallBudgetMs: 1e12 }), wrongRun = await sheetOf({}, { runs: [R0], wallBudgetMs: 1e12, approval: { ...APPROVAL, runId: 'q'.repeat(24) } });
+  const unapproved = await sheetOf({}, { runs: [R0], ...SHEET0 }), wrongRun = await sheetOf({}, { runs: [R0], ...SHEET0, approval: { ...APPROVAL, runId: 'q'.repeat(24) } });
   check('S1 [A] REAL MODE IS ONE APPROVED RUN 0, REFUSED BEFORE ANY EFFECT: a sheet of two runs with no gate or readback mark on run 0 is refused and no driver is called. So is a single run 0 without those marks, one with no approval, and one approved for another run id',
     [two, bare, unapproved, wrongRun].every((x) => x.out.ended === 'refused' && x.out.runs.length === 0 && effects(x.w).length === 0 && x.out.clearance?.ok === false), J([two, bare, unapproved, wrongRun].map((x) => [x.out.ended, x.out.problems, effects(x.w).length])));
-  const ok = await sheetOf({}, { runs: [R0], wallBudgetMs: 1e12, approval: APPROVAL });
+  const ok = await sheetOf({}, { runs: [R0], ...SHEET0, approval: APPROVAL });
   check('S2 THE APPROVED RUN 0 RUNS AND CLEARS: one run, gate open, sheet ended at readback, last clean-up acknowledged, clearance given',
     ok.out.ended === 'readback' && ok.out.runs.length === 1 && ok.out.runs[0].gate.ok === true && ok.out.finalCleanup.ok === true && ok.out.clearance?.ok === true, J([ok.out.ended, ok.out.clearance, ok.out.runs[0] && names(ok.out.runs[0].gate)]));
-  const nack = await sheetOf({ finalReleaseNack: true }, { runs: [R0], wallBudgetMs: 1e12, approval: APPROVAL });
+  const nack = await sheetOf({ finalReleaseNack: true }, { runs: [R0], ...SHEET0, approval: APPROVAL });
   check('S3 [A] A LAST CLEAN-UP THAT IS NOT ACKNOWLEDGED IS THE RESULT: run 0 passes its gate, then the sheet\'s own final release is not acknowledged. The sheet ends as cleanup-failed, keeps `readback` as what it had been, and clears nothing',
     nack.out.ended === 'cleanup-failed' && nack.out.priorEnded === 'readback' && nack.out.finalCleanup.ok === false && nack.out.clearance?.ok === false && nack.out.clearance?.why?.join().includes('clean-up'), J([nack.out.ended, nack.out.priorEnded, nack.out.clearance]));
   const sim = await sheetOf({}, { runs: [RUN, { ...RUN, id: '1' }], wallBudgetMs: 1e12 }, { mode: 'sim' });
@@ -111,7 +112,7 @@ const R0 = { ...RUN, gate: true, readback: true }, APPROVAL = { run: '0', runId:
 
 // ── TIMING AND STOPS (Aster c21060d0) ──
 {
-  const ns = await one({ noStopDriver: true }), nss = await sheetOf({ noStopDriver: true }, { runs: [R0], wallBudgetMs: 1e12, approval: APPROVAL });
+  const ns = await one({ noStopDriver: true }), nss = await sheetOf({ noStopDriver: true }, { runs: [R0], ...SHEET0, approval: APPROVAL });
   check('T1 [A] NO STOP DRIVER, NO RUN: a run handed no stop check makes no driver call and ends as error; a sheet handed none is refused',
     ns.rep.outcome === 'error' && effects(ns.w).length === 0 && ns.rep.gate.ok === false && nss.out.ended === 'refused' && effects(nss.w).length === 0, J([ns.rep.outcome, ns.rep.error, effects(ns.w), nss.out.ended]));
   const se = await one({ stopIn: 'evidence' }), sr = await one({ stopIn: 'reconcile' }), ss = await one({ stopIn: 'suspect' });
@@ -119,7 +120,7 @@ const R0 = { ...RUN, gate: true, readback: true }, APPROVAL = { run: '0', runId:
   check('T2 [A] A STOP THAT APPEARS DURING THE EVIDENCE READ IS ASKED BEFORE THE NEXT CALL: a stop first visible inside evidence() ends the run as stopped with no reconcile and no suspect call after it. One appearing inside reconcile() stops before suspect, and one inside the last call, suspect(), still makes the run stopped and shuts its gate',
     se.rep.outcome === 'stopped' && after(se.w, 'evidence').length === 0 && sr.rep.outcome === 'stopped' && after(sr.w, 'reconcile').length === 0 && ss.rep.outcome === 'stopped' && ss.rep.gate.ok === false, J([se.rep.outcome, after(se.w, 'evidence'), sr.rep.outcome, after(sr.w, 'reconcile'), ss.rep.outcome]));
   const WALL = 1_800_000;
-  const slow = await sheetOf({ costMs: { evidence: 2_000_000 } }, { runs: [R0], wallBudgetMs: WALL, approval: APPROVAL });
+  const slow = await sheetOf({ costMs: { evidence: 2_000_000 } }, { runs: [R0], ...SHEET0, approval: APPROVAL });
   const r = slow.out.runs[0];
   check(`T3 [A] THE BOUND IS A DEADLINE: a run whose evidence read takes 2 000 s of clock ends as deadline, not converged. Its gate is shut and names the bound (${worstCaseMs(RUN) / 1000} s for this run, clean-up reserve apart), the sheet ends there on a 1 800 s wall, and nothing is cleared. Both controls are off`,
     r?.outcome === 'deadline' && r.gate.ok === false && names(r.gate).includes('enforced bound') && r.withinBound === false && slow.out.ended === 'deadline' && slow.out.clearance?.ok === false && !slow.w.frameOn && !slow.w.linkCut && !slow.w.log.includes('reconcile'), J([r?.outcome, r?.elapsedMs, slow.out.ended, slow.out.clearance]));

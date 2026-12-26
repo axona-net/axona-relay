@@ -432,3 +432,52 @@ Still not built: the glue from these drivers to the six real relay files; the te
 publisher, reader and root-census drivers; a watchdog that releases a link cut on a running
 relay. `hard: true` bounds a driver that hangs. It does not bound a controller process that
 is itself stopped, which stays the watchdog's job.
+
+## Controller revision 4 (returned by Aster 5018f8ce, 2c0a75c2, 3ae86bc7), 2026-12-26
+
+Revision 3 was returned again, scoped: do not move to testnet. Eight cases, and one request
+(the roster). Each was reproduced first against the controller at 53d6948 with one scratch
+file, and all eight reproduced. Each is now a check in `test-controller-r4.mjs`.
+
+| Case | What revision 3 did | What revision 4 does |
+|---|---|---|
+| A `linkCut` abandoned at the deadline, that cuts 180 ms later | Reported its clean-up done; the link was cut again after the hand-back | The clean-up waits for an abandoned WRITE inside half its reserve. One still running at the end makes the run `cleanup-failed` and names it |
+| The same, for a driver that can be told | No signal reached a driver | Every effect is handed a token. `tok.live()` is false from the moment the clean-up begins. A driver asks it immediately before it writes |
+| `clearControl` answering `{acknowledged:false}` | Cleared the sheet with the frame fault on | A removal is done only when acknowledged, in the run, in its clean-up and in the sheet's last clean-up |
+| Preflight, a link cut whose control file is missing | Passed (`controlMtime -1`), and passed `cutNodes 3` | Needs each link cut to report a control it PARSED: disabled, zero nodes, of this run, at the named path and digest, with this preflight's challenge |
+| `betweenRuns` throws | The throw left `runSheet` with no report | Bounded at 30 s; a throw or a late answer stops the sheet with a report |
+| A final release that takes 1,200 s | Clearance kept (1,274 s against 802 s) | One deadline for both clean-up calls, read on the clock; and a bound on the whole sheet |
+| A call that blocks | Only the run's bound limited it | A limit per call (`callMs`, 60 s in run 0). Real mode abandons whatever the caller passed for `hard` |
+| The two-way test | Rows matched with no regard to time | Rows count from the acknowledged release to the control removal; the round's offer and completion must both fall there; a short node id must fit ONE relay of the roster and a short round id ONE round |
+| The reader | Any reader that said the right booleans | The run STATES its reader and its replay limit; the gate needs that reader, the replay time inside the limit, one winner from the reader's join to its exit, full ids and role evidence |
+| The approval | Bound to a run id | Bound to the digest of `RUN0` and `SHEET0` with the build and the six slots. Any other value in the sheet is refused before a driver is called |
+| The expected ids | The preload plus whatever the writer returned | A roster the writer hands back, side by side, distinct, in the number the run states |
+| The roster | Preflight accepted 10 hex and returned nothing | Preflight returns six full ids with sides. A root that is not a member on its own side ends the run as `foreign-root` |
+
+`RUN0` is run 0 of the sheet: 30 messages, a 60 s cut, no frame fault, 60 / 600 / 300 / 30 /
+30 / 60 / 30 s, a rank-7 reader that does not serve, in the topic's region, on a full mesh,
+with 30 s to replay. NEW figures the sheet has not carried and v0.7 must: 60 s per call, a
+5 s separation check, a 500 ms poll, 30 s for the check between runs.
+
+A READ that is abandoned (the evidence, the roots) is listed in `cleanup.abandoned` and does
+not fail the clean-up: it writes nothing. The reconciliation counts as a write, because a
+reader node joins.
+
+WHAT THIS DOES NOT DO. The token is a request. A driver that does not ask it still writes
+late, and the controller says `cleanup-failed` and cannot do more: that is the watchdog's.
+The node ids of the roster are read from the six processes at preflight and are not in the
+approval's digest; the slots and their sides are.
+
+`link-cut-control.mjs` now reports `control: { read, enabled, cutNodes, mtime, runId,
+challenge, path, digest }` at every read. CHANGED BEHAVIOUR: an enabled list with one
+malformed entry used to cut the well-formed ones. It now reads `invalid` and cuts nothing.
+
+- `test-controller-r4.mjs`: 15 checks. `test-link-cut-read.mjs`: 6 checks, no kernel.
+- The older suites were moved to the new interface (`test-world.mjs` carries full 66-hex
+  ids, a roster, timed rows, an acknowledged removal and the reader's fields). The sim's
+  gate is now shut on three items, each a thing the sim is not: assisted, a reader with two
+  links of six, ids compared by key.
+- Mutants: 23 of the controller and 3 of the link-cut read, each caught by a named check.
+  Two survived the first pass (the round's offer outside the window; a short id fitting two
+  relays) and each got a case.
+- `test-controller-invariants.mjs` takes a seed COUNT as its first argument, not a path.

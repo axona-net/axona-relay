@@ -64,6 +64,9 @@ const unlink = async (a, b) => {
 };
 const raw = []; for (let i = 0; i < 6; i++) raw.push(await makePeer(i));
 let S = null, n0 = 0, extra = [];
+// The roster the controller matches roots against: six full ids. The SIDES are drawn per topic, so topic() writes them here.
+const roster = raw.map((p) => ({ name: p.name, id: p.hex, side: null }));
+const PRE = { ok: true, problems: [], runId: 'sim', build: 'sim', roster };
 
 // THE SIM'S DRIVERS. Each is the smallest thing that does the named act on in-process peers.
 const d = {
@@ -76,25 +79,27 @@ const d = {
     for (const c of [A, B]) { await link(c[0], c[1]); await link(c[1], c[2]); await link(c[0], c[2]); }
     await link(A[0], B[0]);
     for (const p of raw) p.logs.length = 0;
+    for (const r of roster) r.side = A.some((p) => p.hex === r.id) ? 'A' : 'B';
     const tHex = T.toString(16).padStart(66, '0');
     S = { desc, T, A, B, prefix: tHex.slice(0, 12), role: (p) => p.am.axonRoles.get(T) }; n0 = sw.rows().length;
     return { prefix: S.prefix };
   },
   setControl: async (c) => { writeFileSync(control, JSON.stringify({ seed: 1, peers: raw.map((p) => p.hex), types: null, dropPct: 0, delayMs: 0, ...c })); mt += 2; utimesSync(control, mt, mt); sw.refresh(); },
-  clearControl: async () => { if (existsSync(control)) rmSync(control); sw.refresh(); },
+  // acknowledged because this process removed the file and made the switch read that it is gone
+  clearControl: async () => { if (existsSync(control)) rmSync(control); sw.refresh(); return { acknowledged: !existsSync(control) }; },
   preload: async () => ({ expectedKeys: [] }),                       // nothing before the cut: both roots are born under it
   linkCut: async () => { await unlink(S.A[0], S.B[0]); },
   separated: async () => !S.A[0].node.synaptome.has(S.B[0].big) && !S.B[0].node.synaptome.has(S.A[0].big),
   writeEachSide: async (run) => {
     for (let k = 1; k <= 3; k++) { await S.A[2].peer.pub(S.desc, { key: `${run.id}:A${k}`, pad: 'x'.repeat(16000) }, { signWith: author }); await wait(150); }
     await wait(200); await S.B[2].peer.pub(S.desc, { key: `${run.id}:B1` }, { signWith: author }); await wait(300);
-    return { keys: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`, `${run.id}:B1`] };
+    return { keys: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`, `${run.id}:B1`], bySide: { A: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`], B: [`${run.id}:B1`] } };
   },
-  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => ({ id: p.hex.slice(0, 10), side: S.A.includes(p) ? 'A' : 'B' })),
+  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => ({ id: p.hex, side: S.A.includes(p) ? 'A' : 'B' })),
   // the sim restores the one link itself: ASSISTED. The release is acknowledged because this process made it.
   linkRelease: async () => { if (S && !S.A[0].node.synaptome.has(S.B[0].big)) await link(S.A[0], S.B[0]); return { acknowledged: true, assisted: true }; },
   edgeRestored: async () => S.A[0].node.synaptome.has(S.B[0].big) && S.B[0].node.synaptome.has(S.A[0].big),
-  expectedRoot: async () => S.B[0].hex.slice(0, 10),                 // the closest of the six to the topic
+  expectedRoot: async () => S.B[0].hex,                 // the closest of the six to the topic
   seatEachSide: async () => { await S.A[2].peer.sub(S.desc, () => {}, {}); await S.B[2].peer.sub(S.desc, () => {}, {}); await wait(300); return {}; },
   suspect: async () => ({ known: true, rebinds: 0, unbound: 0, paths: 0 }),   // in-memory transport: there is no handle to re-bind and the links are the ones this file made
   betweenRuns: async () => null,
@@ -114,12 +119,13 @@ const d = {
     let min = Infinity, max = 0, readerHeld = false;
     const sample = () => { const n = [...raw, fresh].filter(isRoot).length; min = Math.min(min, n); max = Math.max(max, n); if (isRoot(fresh)) readerHeld = true; };
     await link(fresh, S.A[1]); await link(fresh, S.A[2]); sample();
+    const winnerNow = () => { const w = raw.filter(isRoot); return w.length === 1 ? w[0].hex : null; }, winnerAtJoin = winnerNow();
     // The replay is TIMED against a budget (30 s unless the run says), not looked at once: a first replay has been seen 15 s after
     // the subscribe. The roots are counted for the whole wait, and for 2.5 s at least.
     const tSub = Date.now(), budget = run.replayBudgetMs ?? 30_000; let replayMs = null;
     const got = new Map(); await fresh.peer.sub(S.desc, (env) => { const k = env?.message?.key; got.set(k, (got.get(k) || 0) + 1); }, { since: 'all' });
     for (;;) { const el = Date.now() - tSub; sample(); if (replayMs === null && expected.every((k) => got.has(k))) replayMs = el; if ((replayMs !== null && el >= 2500) || el >= budget) break; await wait(50); }
-    const winners = raw.filter(isRoot);
+    const winners = raw.filter(isRoot), winnerAtExit = winnerNow();
     const keyOf = (e) => { try { return JSON.parse(e.json)?.message?.key; } catch { return undefined; } };
     const held = winners.length === 1 ? (S.role(winners[0]).cache || []).map(keyOf) : null;
     for (const q of [S.A[1], S.A[2]]) await unlink(fresh, q);        // the reader must not stay as a path between the groups of the next run
@@ -130,31 +136,34 @@ const d = {
     const union = held !== null && held.length === expected.length && expected.every((k) => held.includes(k));
     return { expected: expected.length, received: got.size, missing, duplicated: dup, unexpected, clean, freshReplayFull: clean, replayMs,
       exactUnion: union, unionSource: 'winner', winnerHolds: held ? held.length : null,
+      // What this sim's reader IS, said as it is: two links of six, its region not established, ids compared by message key.
+      readerSameRegion: null, readerFullMesh: false, fullIds: false, roleEvidence: true, winnerAtJoin, winnerAtExit,
       readerRank: want, readerServes: serves, readerHeldRoot: readerHeld, rootsDuringReplay: min === 1 && max === 1 ? 1 : (min === 0 ? 0 : max), rootsAfterReader: after };
   },
   stopCheck: async () => null,
 };
 
 console.log('test-controller-sim: the run controller over six real kernel peers (in-memory transport; no socket, no bridge, no relay)');
+const STATED = { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 };   // what run 0 of the sheet states; the sim's reader is NOT all of it
 const sheet = { wallBudgetMs: 400_000, runs: [
-  { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000 },
-  { id: '1', kind: 'delay-200', fault: { dropPct: 0, delayMs: 200 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000 },
-  { id: '2', kind: 'erase-all', fault: { dropPct: 100, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 15_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000 },
+  { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
+  { id: '1', kind: 'delay-200', fault: { dropPct: 0, delayMs: 200 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
+  { id: '2', kind: 'erase-all', fault: { dropPct: 100, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 15_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
 ] };
-const out = await runSheet(sheet, d, { pre: { ok: true, problems: [] }, mode: 'sim' });   // preflight is the relays'; the sim has no relay to ask (test-controller.mjs covers it)
+const out = await runSheet(sheet, d, { pre: PRE, mode: 'sim' });   // preflight is the relays'; the sim has no relay to ask (test-controller.mjs covers it)
 const [r0, r1, r2] = out.runs;
 const brief = (r) => r && ({ outcome: r.outcome, roots: r.rootsUnderCut, ms: r.edgeToRootMs, assisted: r.assisted, rounds: r.summary && { n: r.rounds.length, completed: r.summary.completed, underFault: r.completedUnderFault, afterFault: r.completedAfterFault }, discarded: r.discardedAtRemoval, fault: r.fault && { delay: r.fault.delay?.frames, erasure: r.fault.erasure?.frames }, replica: r.replicaFrames, sync: r.syncFrames, rec: r.reconcile });
 check('1 THE SHEET RUNS TO ITS END: three runs, each on its own topic, each starting with a LINK cut that held, each reading TWO roots under the cut before the link is restored. The link restoration is the sim\'s own act and every run is marked ASSISTED',
   out.ended === 'complete' && out.runs.length === 3 && out.runs.every((r) => r.rootsUnderCut === 2 && r.assisted === true && r.steps.some((s) => s.name === 'cut held')) && new Set(out.runs.map((r) => r.topic)).size === 3, JSON.stringify({ ended: out.ended, runs: out.runs.map(brief) }));
-check('2 RUN 0, NO FAULT: one root inside the budget with the kernel\'s own root check on its own clock; the scorer finds this topic\'s round complete; nothing delayed, nothing erased; a peer that did not exist until then reads all four expected keys, each once, and nothing else. The single root is the expected one and STAYS through the settle and the clean interval. Its GATE fails on exactly one item, the unassisted return, because this sim restores the link itself: a sim run can never open the way to a testnet run',
-  r0?.outcome === 'converged' && r0.edgeToRootMs > 0 && r0.stable === true && r0.expectedRootOk === true && r0.usable === true && r0.gate.ok === false && r0.gate.missing.length === 1 && r0.gate.missing[0].includes('unassisted') && r0.summary.completed >= 1 && (r0.fault.delay?.frames || 0) === 0 && (r0.fault.erasure?.frames || 0) === 0 && r0.reconcile.clean === true && r0.reconcile.received === 4 && r0.reconcile.exactUnion === true && r0.reconcile.winnerHolds === 4 && r0.reconcile.readerRank === 7 && r0.reconcile.readerHeldRoot === false && r0.reconcile.rootsDuringReplay === 1 && r0.reconcile.rootsAfterReader === 1 && r0.twoWayFrames === true && out.clearance.ok === false, JSON.stringify(brief(r0)));
+check('2 RUN 0, NO FAULT: one root inside the budget with the kernel\'s own root check on its own clock; the scorer finds this topic\'s round complete; nothing delayed, nothing erased; a peer that did not exist until then reads all four expected keys, each once, and nothing else. The single root is the expected one and STAYS through the settle and the clean interval. Its GATE is shut on exactly three items, each a thing this sim is not: the return was assisted (the sim restores the link itself), the reader has two links of six and no stated region, and ids are compared by message key. Every other item is met, the roster, the window of the two-way frames, the written roster of four, the replay time and the one winner included. A sim run can never open the way to a testnet run',
+  r0?.outcome === 'converged' && r0.edgeToRootMs > 0 && r0.stable === true && r0.expectedRootOk === true && r0.usable === true && r0.gate.ok === false && r0.gate.missing.length === 3 && ['unassisted', 'the one the run states', 'full message ids'].every((w) => r0.gate.missing.some((m) => m.includes(w))) && r0.rosterOk === true && r0.writeRosterOk === true && r0.replayInLimit === true && r0.winnerHeld === true && r0.summary.completed >= 1 && (r0.fault.delay?.frames || 0) === 0 && (r0.fault.erasure?.frames || 0) === 0 && r0.reconcile.clean === true && r0.reconcile.received === 4 && r0.reconcile.exactUnion === true && r0.reconcile.winnerHolds === 4 && r0.reconcile.readerRank === 7 && r0.reconcile.readerHeldRoot === false && r0.reconcile.rootsDuringReplay === 1 && r0.reconcile.rootsAfterReader === 1 && r0.twoWayFrames === true && out.clearance.ok === false, JSON.stringify([r0?.gate, r0?.twoWayWindow, brief(r0)]));
 check('3 RUN 1, 200 ms ON EVERY HAND-OVER FRAME: still one root, and the round COMPLETES UNDER THE FAULT: the control stays on for 2 s after one root is read, and no frame is discarded when it is removed; the fault summary counts DELAYED frames and no erased ones; the reader is clean. Delay and erasure are separate lines of the report',
   r1?.outcome === 'converged' && r1.completedUnderFault >= 1 && r1.discardedAtRemoval === 0 && (r1.fault.delay?.frames || 0) >= 1 && (r1.fault.erasure?.frames || 0) === 0 && r1.reconcile.clean === true, JSON.stringify(brief(r1)));
 check('4 RUN 2, EVERY HAND-OVER FRAME ERASED: the run ends as TIMEOUT at its 15 s budget with no time to one root, and it is still scored: erased frames counted, no delayed ones, and NO round completed under the fault (a round that completes after the control is removed is counted apart and printed below). The control is gone when the sheet ends',
   r2?.outcome === 'timeout' && r2.edgeToRootMs == null && r2.timeoutAt === 'no single root' && (r2.fault.erasure?.frames || 0) >= 1 && (r2.fault.delay?.frames || 0) === 0 && r2.completedUnderFault === 0 && !existsSync(control), JSON.stringify(brief(r2)));
 for (const r of out.runs) console.log(`     observed run ${r.id} (${r.kind}): ${r.outcome}; to one root ${r.edgeToRootMs} ms (assisted, in-process); rounds ${r.rounds?.length} (completed under the fault ${r.completedUnderFault}, after it ${r.completedAfterFault}; discarded at removal ${r.discardedAtRemoval}); delayed ${r.fault?.delay?.frames ?? 0}, erased ${r.fault?.erasure?.frames ?? 0}; replica frames ${r.replicaFrames}, ordinary sync frames ${r.syncFrames}; reader ${JSON.stringify(r.reconcile)}`);
 // A READER THAT CAN CHANGE OWNERSHIP, AS ITS OWN CASE: rank 2 (closer than five of the six, farther than the root) and able to serve.
-const out2 = await runSheet({ wallBudgetMs: 300_000, runs: [{ id: 'rank2', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, readerRank: [2, 3], readerServes: true }] }, d, { pre: { ok: true, problems: [] }, mode: 'sim' });
+const out2 = await runSheet({ wallBudgetMs: 300_000, runs: [{ id: 'rank2', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED, readerRank: [2, 3], readerServes: true }] }, d, { pre: PRE, mode: 'sim' });
 const q = out2.runs[0], claim = q?.reconcile && (q.reconcile.readerHeldRoot === true || q.reconcile.rootsDuringReplay !== 1 || q.reconcile.rootsAfterReader !== 1);
 check('5 A CLOSE READER THAT CAN SERVE IS COUNTED: the reader is drawn at rank 2 or 3 (closer to the topic than at least four of the six, farther than the root) and left able to take a root. Whatever it does is in the report: its rank, whether it held a root, the roots counted across all seven while it read and the roots left after it went. IF any second claim was seen, the gate names it; a full replay does not hide it',
   [2, 3].includes(q?.reconcile?.readerRank) && q.reconcile.readerServes === true && typeof q.reconcile.readerHeldRoot === 'boolean' && Number.isInteger(q.reconcile.rootsDuringReplay) && (!claim || q.gate.missing.some((m) => m.includes('no second root'))), JSON.stringify(brief(q)));

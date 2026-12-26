@@ -2,8 +2,16 @@
 // A fake world for controller.mjs: a clock that moves only when slept, and drivers whose behaviour `o` fixes.
 // Anything not fixed is the well-behaved value. No kernel, no network, no process.
 export const TOPIC = 'aaaaaaaaaaaa';
-export const A_ID = 'a1a1a1a1a1', B_ID = 'b2b2b2b2b2';                 // the root on side A, the root on side B (the expected survivor)
-export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500 };
+export const A_ID = 'a1'.repeat(33), B_ID = 'b2'.repeat(33);           // the root on side A, the root on side B (the expected survivor): full 66 hex
+// The six relays of a run, three a side. A_ID and B_ID are two of them.
+export const ROSTER = [['b1-1', A_ID, 'A'], ['b1-2', 'a3'.repeat(33), 'A'], ['b1-3', 'a5'.repeat(33), 'A'], ['b2-1', B_ID, 'B'], ['b2-2', 'b4'.repeat(33), 'B'], ['b2-3', 'b6'.repeat(33), 'B']].map(([name, id, side]) => ({ name, id, side }));
+// What a reconciliation says of the reader when all is as the run states.
+export const GOOD_READER = { readerRank: 7, readerServes: false, readerSameRegion: true, readerFullMesh: true, replayMs: 1_200, winnerAtJoin: 'b2'.repeat(33), winnerAtExit: 'b2'.repeat(33), fullIds: true, roleEvidence: true };
+export const READER = { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 };
+// A clean preflight result for the sheet cases.
+export const PRE = { ok: true, problems: [], runId: 'r'.repeat(24), build: 'abc', roster: ROSTER };
+const s10 = (x) => String(x).slice(0, 10);
+export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500, expectedMessages: 3, reader: READER };
 export const CLEANUPS = new Set(['clearControl', 'linkRelease']);
 export const rng = (seed) => { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; };
 
@@ -11,7 +19,7 @@ export function world(o = {}) {
   const w = { t: 0, log: [], frameOn: false, linkCut: false, stoppedAt: null, firstSole: false, sawChange: false, releasedAt: null,
     stopAtCall: null, stopIn: null, throwAt: null, breakAt: null, splits: true, sides: ['A', 'B'], ids: [A_ID, B_ID], edgeAfterMs: 4000, healAfterMs: 3000, flapAtMs: null, assisted: false,
     ackRelease: true, releaseThrows: false, clearThrows: false, finalReleaseNack: false, evidenceComplete: true, rows: true, roundsDiffer: false, reconcileOk: true,
-    reconcile: null, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, soleFlip: false, costMs: {}, ...o };
+    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, soleFlip: false, costMs: {}, ...o };
   let calls = 0, soleReads = 0;
   // every driver call: counted, logged, may cost time (costMs[name]), may throw, may be where a stop first becomes visible (stopIn)
   const call = (name) => { calls++; w.log.push(name); if (w.costMs[name]) w.t += w.costMs[name]; if (w.stopIn === name) w.stopNow = true; if (w.throwAt === name) throw new Error(`${name} failed`); };
@@ -34,21 +42,27 @@ export function world(o = {}) {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
     topic: async () => { call('topic'); return { prefix: TOPIC }; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
-    clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); w.frameOn = false; },
-    preload: async () => { call('preload'); return { expectedKeys: ['r:0'] }; },
+    clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
+    preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },
     linkCut: async () => { w.linkCut = true; w.linkCutEver = true; w.cutAt = T(); w.releasedAt = null; w.wrote = false; call('linkCut'); },
     separated: async () => { call('separated'); return !(w.breakAt !== null && T() - w.cutAt >= w.breakAt); },
-    writeEachSide: async () => { call('writeEachSide'); w.wrote = true; return { keys: ['r:A', 'r:B'] }; },
+    writeEachSide: async () => { call('writeEachSide'); w.wrote = true; return w.noWrites ? { keys: [], bySide: { A: [], B: [] } } : { keys: ['r:A', 'r:B'], bySide: { A: ['r:A'], B: ['r:B'] } }; },
     seatEachSide: async () => { call('seatEachSide'); w.wrote = true; return {}; },
     roots: async () => { call('roots'); const r = rootsVal(); if (w.firstSole && (r.length !== 1 || r[0].id !== w.firstSoleId)) w.sawChange = true; if (r.length === 1 && w.releasedAt !== null && !w.firstSole) { w.firstSole = true; w.firstSoleId = r[0].id; } return r; },
     linkRelease: async (run) => { w.log.push('linkRelease'); if (w.releaseThrows) throw new Error('control file not writable'); if (!w.ackRelease || (run === null && w.finalReleaseNack)) return { acknowledged: false, problem: 'b2-2 did not acknowledge' }; w.linkCut = false; if (w.releasedAt === null) w.releasedAt = T(); return w.assisted === undefined ? { acknowledged: true } : { acknowledged: true, assisted: w.assisted }; },
     edgeRestored: async () => { call('edgeRestored'); return w.releasedAt !== null && T() - w.releasedAt >= w.edgeAfterMs; },
     expectedRoot: async () => { call('expectedRoot'); return w.expectedRoot; },
-    evidence: async () => { call('evidence'); if (w.hangAt === 'evidence') return new Promise(() => {}); if (w.lateMs) await new Promise((r) => setTimeout(r, w.lateMs)); return { complete: w.evidenceComplete, problems: w.evidenceComplete ? [] : ['b2-2: observation log not readable'],
-      rows: w.rows ? [{ t: 1, ev: 'merge-offer', ctx: { topic: TOPIC, corr: C }, relay: 'b1-1' }, { t: 2, ev: 'merge-step5', ctx: { topic: TOPIC, corr: C }, relay: 'b1-1' }, { t: 3, ev: 'merge-complete', ctx: { topic: TOPIC, corr: C }, relay: 'b2-1' }] : [],
-      // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
-      faultRows: w.rows ? [{ action: 'pass', type: 'pubsub:replayup', from: A_ID, to: B_ID, corr: C, topic: TOPIC }, { action: 'pass', type: 'pubsub:replayack', from: B_ID, to: A_ID, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
-    reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1 }; },
+    // Rows carry the world's own clock. By default the round sits just after the first edge: inside the run's window.
+    // offerEarly puts only the round's OFFER before the release, completeEarly only its COMPLETION. rowsAt 'before-release' puts every row before the release; 'after-removal' puts them at the read, after the control went.
+    evidence: async () => { call('evidence'); if (w.hangAt === 'evidence') return new Promise(() => {}); if (w.lateMs) await new Promise((r) => setTimeout(r, w.lateMs));
+      const t0 = w.rowsAt === 'before-release' ? (w.cutAt ?? 0) + 10 : w.rowsAt === 'after-removal' ? T() - 400 : (w.releasedAt ?? 0) + w.edgeAfterMs + 100;
+      const CA = C + 'aa', CB = C + 'bb', obs = (c, dt) => [{ t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TOPIC, corr: c }, relay: 'b2-1' }];
+      const from = w.shortFrom ? A_ID.slice(0, 6) : s10(A_ID);
+      return { complete: w.evidenceComplete, problems: w.evidenceComplete ? [] : ['b2-2: observation log not readable'],
+        rows: !w.rows ? [] : w.corrAmbiguous ? [...obs(CA, 0), ...obs(CB, 1)] : obs(C, 0),
+        // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
+        faultRows: w.rows ? [{ at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
+    reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1, ...GOOD_READER }; },
     betweenRuns: async () => { w.log.push('betweenRuns'); return w.betweenProblem ?? null; },
   };
   if (!w.noSuspectDriver) d.suspect = async () => { call('suspect'); return w.suspect; };

@@ -23,8 +23,14 @@
 //
 // CONTROL (JSON at TWO_ROOTS_LINK_CONTROL): { "enabled": true, "cutNodes": ["<66-hex node id>", ...] }
 // Missing, unreadable or enabled:false means NOTHING is cut. RELEASE dials nothing.
+// "Nothing is cut" is the fail-safe. It is NOT a statement that a control was read. Every read reports what it found:
+//   control: { read: 'missing' | 'invalid' | 'valid', enabled, cutNodes, mtime, runId, challenge, path, digest }
+// 'valid' needs a JSON object with a boolean `enabled` and, when enabled, a list in which EVERY entry is a 66-hex node id.
+// A list with one malformed entry is 'invalid' and cuts nothing. `runId` and `challenge` are echoed from the file, so a
+// preflight that writes a fresh challenge can tell this read from an older one. `digest` is the sha256 of the file's text.
 // =====================================================================
 import { readFileSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { installLinkCut } from './link-cut.mjs';
 
 export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250, onControl = null } = {}) {
@@ -33,13 +39,25 @@ export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_
   const short = (h) => String(h).slice(0, 10);
   function readControl() {
     let m = -1, want = new Set();
+    const ctl = { read: 'missing', enabled: null, cutNodes: 0, mtime: -1, runId: null, challenge: null, path: controlPath, digest: null };
     try { m = statSync(controlPath).mtimeMs; } catch { m = -1; }
     if (m === st.mtime) return false;
     st.mtime = m;
-    if (m !== -1) { try { const c = JSON.parse(readFileSync(controlPath, 'utf8')); if (c && c.enabled === true && Array.isArray(c.cutNodes)) want = new Set(c.cutNodes.filter((h) => typeof h === 'string' && /^[0-9a-f]{66}$/.test(h))); } catch { want = new Set(); } }
-    st.want = want; row({ action: 'control', cutNodes: want.size });
+    if (m !== -1) {
+      ctl.mtime = m; ctl.read = 'invalid';
+      try {
+        const text = readFileSync(controlPath, 'utf8'); ctl.digest = createHash('sha256').update(text).digest('hex');
+        const c = JSON.parse(text), list = c?.cutNodes, okList = Array.isArray(list) && list.every((h) => typeof h === 'string' && /^[0-9a-f]{66}$/.test(h));
+        if (c && typeof c === 'object' && !Array.isArray(c) && typeof c.enabled === 'boolean' && (c.enabled ? okList : (list === undefined || okList))) {
+          ctl.read = 'valid'; ctl.enabled = c.enabled; ctl.runId = typeof c.runId === 'string' ? c.runId : null; ctl.challenge = typeof c.challenge === 'string' ? c.challenge : null;
+          if (c.enabled) want = new Set(list);
+        }
+      } catch { want = new Set(); }
+    }
+    ctl.cutNodes = want.size;
+    st.want = want; st.control = ctl; row({ action: 'control', cutNodes: want.size, read: ctl.read });
     st.ackAt = now(); st.ackMtime = m;                                  // the acknowledgement: THIS control file, read at THIS time
-    if (onControl) { try { onControl({ ackAt: st.ackAt, controlMtime: m, cutNodes: want.size, meshes: st.pairs.length }); } catch { /* evidence only */ } }
+    if (onControl) { try { onControl({ ackAt: st.ackAt, controlMtime: m, cutNodes: want.size, meshes: st.pairs.length, control: ctl }); } catch { /* evidence only */ } }
     return true;
   }
   function enforce(pair, via) {
@@ -72,7 +90,7 @@ export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_
     start() { if (!st.timer) { st.timer = setInterval(() => refresh('poll'), pollMs); st.timer.unref?.(); } },
     stop() { if (st.timer) clearInterval(st.timer); st.timer = null; for (const p of st.pairs) { try { p.lc.uninstall(); } catch { /* */ } } st.pairs.length = 0; st.restore?.(); },
     rows: () => st.rows.slice(), meshes: () => st.pairs.length,
-    status: () => ({ meshes: st.pairs.length, ackAt: st.ackAt ?? null, controlMtime: st.ackMtime ?? null, cutNodes: st.want.size, cutNames: st.pairs.map((p) => [...p.cut.values()].reduce((n, s) => n + s.size, 0)) }),
+    status: () => ({ meshes: st.pairs.length, ackAt: st.ackAt ?? null, controlMtime: st.ackMtime ?? null, control: st.control ?? null, cutNodes: st.want.size, cutNames: st.pairs.map((p) => [...p.cut.values()].reduce((n, s) => n + s.size, 0)) }),
   };
 }
 
@@ -91,7 +109,7 @@ if (process.env.TWO_ROOTS_LINK_CONTROL && process.env.TWO_ROOTS_LINK_PRELOAD ===
       // every control read rewrites the status: acknowledged, when, and on how many meshes
       const mod = await import(pathToFileURL(file).href); const ctl = createLinkCutControl({ onControl: (a) => { if (installedRow) status({ ...installedRow, controlAck: true, ...a }); } });
       if (!ctl.attach(mod.WebRTCTransport)) status({ installed: false, why: 'WebRTCTransport has no start or bindPeer to wrap', module: file.replace(process.cwd(), '.') });
-      else { installedRow = { installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_LINK_CONTROL }; status({ ...installedRow, controlAck: false, meshes: 0, note: 'a mesh is attached only when the transport starts; controlAck, ackAt and meshes are rewritten at every control read' }); ctl.start(); globalThis.__twoRootsLinkCut = ctl; }
+      else { installedRow = { installed: true, module: file.replace(process.cwd(), '.'), controlPath: process.env.TWO_ROOTS_LINK_CONTROL }; status({ ...installedRow, controlAck: false, meshes: 0, note: 'a mesh is attached only when the transport starts; controlAck, ackAt and meshes are rewritten at every control read' }); ctl.start(); globalThis.__twoRootsLinkCut = ctl; }
     }
   } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }
 }
