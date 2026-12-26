@@ -1,4 +1,4 @@
-// two-roots-measure / controller.mjs  (revision 4: Aster 5018f8ce, 2c0a75c2, 3ae86bc7; Orion e9310bbe)
+// two-roots-measure / controller.mjs  (revision 5: Aster cb76b734, 52d427f6; Orion f2738d55)
 // =====================================================================
 // The order of a measurement, and nothing else. Every effect goes through
 // a DRIVER handed in by the caller: this file starts no process, opens no
@@ -70,6 +70,19 @@
 //       approval carries the digest of that baseline with the build and the
 //       six slots. Real mode abandons a driver that does not return.
 // =====================================================================
+// Revision 5 (test-controller-r5.mjs):
+//   R14 A WRITER THAT OUTLIVES THE DRAIN IS LATCHED. If it settles after the clean-up has disabled a control, the disable
+//       is asked AGAIN and must be acknowledged again. The sheet's own last clean-up is recovery. It is never counted as
+//       the run's.
+//   R15 REAL MODE EXECUTES ITS OWN CONSTANTS. After the comparison nothing of the caller's sheet or preflight is read:
+//       the run is RUN0, the limits are SHEET0, the roster is a frozen copy taken at the comparison.
+//   R16 EVERY ROOT SNAPSHOT IS CHECKED AGAINST THE SIX. Not only the two under the cut. A cut that is not acknowledged
+//       APPLIED ends the run before the hold. During the hold a control that is missing, invalid or changed ends it.
+//   R17 A FRAME ROW IS EVIDENCE OF THIS RUN'S ROUND, OR IT IS NOTHING. It must carry this run's id, a round id of at
+//       least 8 hex that the run's own map resolves to ONE round, and a time inside that round's own offer-to-completion
+//       span, give or take the run's stated clock slack.
+//   R18 A STOP IS ASKED OFTEN ENOUGH. The longest gap between two stop checks is measured, and the gate needs it inside
+//       the run's stated limit.
 import { createHash } from 'node:crypto';
 import { scoreRounds, summarize, faultSummary, judge } from './score.mjs';
 
@@ -77,7 +90,7 @@ import { scoreRounds, summarize, faultSummary, judge } from './score.mjs';
 const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') freeze(v); return Object.freeze(o); };
 export const RUN0 = freeze({ id: '0', kind: 'check', gate: true, readback: true, fault: { dropPct: 0, delayMs: 0 }, expectedMessages: 30,
   setupMs: 60_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 300_000, settleMs: 30_000, cleanMs: 30_000, probeMs: 60_000, cleanupMs: 30_000,
-  callMs: 60_000, checkMs: 5_000, pollMs: 500, reader: { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 } });
+  callMs: 60_000, checkMs: 5_000, pollMs: 500, stopGapMs: 70_000, clockSlackMs: 250, reader: { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 } });
 export const SHEET0 = freeze({ wallBudgetMs: 1_800_000, cleanupMs: 30_000, betweenMs: 30_000 });
 const canon = (v) => (v === undefined ? 'undefined' : JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((y) => [y, x[y]])) : x)));
 /** The digest an approval of run 0 carries: the baseline, the build, and the six slots with their sides. Node ids are not in it. */
@@ -207,6 +220,7 @@ export function gateOf(rep) {
     'no second root was claimed while the reader read or after it left, the reader counted': rep.reconcile?.readerHeldRoot === false && rep.reconcile?.rootsDuringReplay === 1 && rep.reconcile?.rootsAfterReader === 1,
     'every log was read whole': rep.evidenceComplete === true,
     'separation was shown for the whole cut': rep.suspect === false,
+    'a stop was asked at least as often as the run states': rep.stopGapOk === true,
     'both controls were removed and acknowledged, with no driver call left running': rep.cleanup?.ok === true,
   };
   const missing = Object.entries(need).filter(([, v]) => v !== true).map(([k]) => k);
@@ -229,7 +243,7 @@ function bounded(promise, ms, hard, what, cap = null) {
 }
 
 /** One run. Never throws. Always returns a report with `outcome`, `cleanup` and `gate`. */
-export async function runOne(run, d, { now = () => Date.now(), mono = () => performance.now(), sleep = realSleep, hard = false, roster = null } = {}) {
+export async function runOne(run, d, { now = () => Date.now(), mono = () => performance.now(), sleep = realSleep, hard = false, roster = null, runId = null } = {}) {
   const rep = { id: run.id, kind: run.kind, startedAt: now(), outcome: null, steps: [], suspect: null, evidenceComplete: null };
   let closed = false;                                                  // R6: nothing is written to a report once it is handed back
   const step = (name, extra = {}) => { if (!closed) rep.steps.push({ name, at: now(), ...extra }); };
@@ -242,7 +256,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   // A call that WRITES (a control, a cut, a message, a reader node joining) is marked; one that only reads is not.
   const track = (what, fn, writes) => { const o = { what, writes }; const p = Promise.resolve().then(fn); o.done = p.then(() => { open.delete(o); }, () => { open.delete(o); }); open.add(o); return p; };
   const one = async (what, fn, writes = false) => { const t = mono(), left = deadlineAt - t, capped = callMs < left; const out = await bounded(track(what, fn, writes), Math.min(left, callMs), hard, what, capped ? callMs : null); if (mono() - t > callMs) throw new Deadline(what, callMs); return out; };
-  const guard = async () => { if (stopped) throw new Stop(stopped); const s = await one('the stop check', () => d.stopCheck()); if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
+  let lastStop = m0, maxStopGap = 0;                                   // R18
+  const guard = async () => { if (stopped) throw new Stop(stopped); const g = mono() - lastStop; if (g > maxStopGap) maxStopGap = g; const s = await one('the stop check', () => d.stopCheck()); lastStop = mono(); if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
   // EVERY driver call of the measurement goes through here: a stop is asked first, and the bound is read after.
   const ask = async (what, fn, writes = false) => { await guard(); due(what); const out = await one(what, fn, writes); due(what); return out; };
   const member = (id) => (Array.isArray(roster) ? roster.find((r) => r.id === id) ?? null : null);
@@ -259,7 +274,9 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       await sleep(Math.max(1, Math.min(stepMs, ms - el)));
     }
   };
-  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); return r; };
+  class Foreign extends Error {}
+  // R16: with a roster, EVERY snapshot is checked. A root that is not one of the six on its own side ends the run.
+  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); if (Array.isArray(roster)) for (const x of r) if (member(x.id)?.side !== x.side) throw new Foreign(`a root (${p10(x.id)}, side ${x.side ?? 'unsaid'}) is not a relay of the roster on its own side`); return r; };
   try {
     if (typeof d.stopCheck !== 'function') throw new Error('no stop driver: a run with nothing that can stop it is not started');
     if (!Number.isFinite(bound) || !(bound > 0)) throw new Error('the run has no finite bound');
@@ -269,8 +286,13 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const pre = await effect('preloaded', () => d.preload(run, tok));
     if (!Array.isArray(pre?.expectedKeys)) throw new Error('preload returned no expected keys');
     linkTouched = true;
-    await effect('link cut', () => d.linkCut(run, tok));
-    const hold = await waitFor('the cut hold', async () => !(await d.separated()), run.cutMs, run.checkMs ?? 1000, { anyTime: true });
+    const cutAck = await effect('link cut', () => d.linkCut(run, tok));
+    // R16: the cut is APPLIED at every relay, said by the driver, or there is no hold.
+    if (cutAck?.acknowledged !== true) { rep.outcome = 'cut-unverified'; rep.cutProblem = cutAck?.problem ?? 'the cut was not acknowledged applied at every relay'; return rep; }
+    let controlLost = null;
+    const hold = await waitFor('the cut hold', async () => { if (typeof d.controlCheck === 'function') { const c = await d.controlCheck(run); if (c?.ok !== true) { controlLost = c?.problem ?? 'a control could not be read as written'; return true; } } return !(await d.separated()); }, run.cutMs, run.checkMs ?? 1000, { anyTime: true });
+    rep.controlWatched = typeof d.controlCheck === 'function';
+    if (controlLost !== null) { rep.outcome = 'control-lost'; rep.controlProblem = controlLost; rep.afterMs = hold.ms; return rep; }
     if (hold.ok) { rep.outcome = 'separation-broken'; rep.afterMs = hold.ms; return rep; }
     step('cut held', { ms: hold.ms });
     // RUN 5 IS EMPTY: nothing is written; the driver only seats a subscriber on each side so that each side has a root.
@@ -287,8 +309,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     if (!(two.length === 2 && rep.oneRootPerSide && rep.rootIdsDistinct)) { rep.outcome = 'no-split'; return rep; }
     rep.rootsUnderCutIds = two.map((r) => ({ id: p10(r.id), side: r.side }));
     // R12: with a roster, a root that is not one of the six on its own side is another node's root. The run measures nothing.
-    const inRoster = Array.isArray(roster) ? two.every((r) => member(r.id)?.side === r.side) : null;
-    if (inRoster === false) { rep.outcome = 'foreign-root'; rep.rosterOk = false; rep.rosterProblem = 'a root under the cut is not a relay of the roster on its own side'; return rep; }
+    const inRoster = Array.isArray(roster) ? true : null;                // rootsNow has already refused any other
     step('two roots read, one per side');
     const rel = await ask('the release', () => d.linkRelease(run), true); rep.releasedAt = now();
     if (rel?.acknowledged !== true) { rep.outcome = 'release-unverified'; rep.releaseProblem = rel?.problem ?? 'not acknowledged at every relay'; return rep; }
@@ -337,10 +358,18 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const roundOf = (short) => { if (!isId(short)) return null; const m = corrs.filter((c) => c === short || c.startsWith(short)); return m.length === 1 ? m[0] : null; };
     const whole = doneUnder.map((r) => r.corr).filter((c) => mine.some((r) => r.ctx.corr === c && r.ev === 'merge-offer' && inWin(r.t)) && mine.some((r) => r.ctx.corr === c && r.ev === 'merge-complete' && inWin(r.t)));
     const sent = fault.filter((r) => r.corr && r.sync !== true && (r.action === 'pass' || r.action === 'release'));
-    const left = sent.filter((r) => inWin(r.at)).map((r) => ({ corr: roundOf(r.corr), from: unshort(r.from), to: unshort(r.to) }));
+    // R17. (a) the row is of THIS run. (b) its round id is at least 8 hex and the run's own map, short form to full, names ONE
+    // round for it: both logs cut round ids to 8 hex, so a set of short ids cannot show that none collide. (c) its time lies
+    // inside that round's own span, offer to completion, give or take the run's clock slack. No order is asked against the
+    // edge: the edge is seen by a poll and a frame may cross before the poll does.
+    const slack = Number.isFinite(run.clockSlackMs) ? run.clockSlackMs : 0, map = ev?.corrMap && typeof ev.corrMap === 'object' ? ev.corrMap : null;
+    const fullOf = (short) => { if (!isId(short) || short.length < 8 || !map) return null; const m = Object.entries(map).filter(([full, sh]) => sh === short || full === short).map(([full]) => full); return m.length === 1 && corrs.includes(m[0]) ? m[0] : null; };
+    const span = (c) => { const o = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-offer').map((r) => r.t), k = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-complete').map((r) => r.t); return o.length && k.length ? [Math.min(...o) - slack, Math.max(...k) + slack] : null; };
+    const ofRun = (r) => runId === null ? true : r.runId === runId;
+    const left = sent.filter((r) => inWin(r.at) && ofRun(r)).map((r) => { const c = fullOf(r.corr), sp = c ? span(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
     const both = whole.find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra));
     rep.twoWayFrames = both !== undefined; rep.twoWayRound = both ?? null;
-    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
+    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, mapped: map !== null, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
     rep.replicaFrames = fault.filter((r) => r.replicate === true).length; rep.syncFrames = fault.filter((r) => r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
     rep.reconcile = await ask('the reconciliation', () => d.reconcile(run, expected, tok), true);   // a reader node joins: a write
@@ -358,9 +387,11 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       rep.suspect = why.length > 0; rep.suspectWhy = why;
     }
     await guard(); due('the end of the run');                           // R1, R6: once more before the run may report
+    rep.maxStopGapMs = maxStopGap; rep.stopGapOk = Number.isFinite(run.stopGapMs) && maxStopGap <= run.stopGapMs;
     return rep;
   } catch (e) {
     if (e instanceof Stop) { rep.outcome = 'stopped'; rep.stop = e.message; }
+    else if (e instanceof Foreign) { rep.outcome = 'foreign-root'; rep.rosterOk = false; rep.rosterProblem = e.message; }
     else if (e instanceof Deadline) { rep.priorOutcome = rep.outcome; rep.outcome = 'deadline'; rep.deadline = e.cap !== null ? `${e.message} did not answer inside the ${e.cap} ms a single call has` : `the run's bound of ${bound - reserve} ms passed at ${e.message}`; }
     else { rep.outcome = 'error'; rep.error = String(e?.message || e); }
     return rep;
@@ -370,11 +401,23 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const problems = [], cms = Math.max(1, run.cleanupMs ?? 30_000), by = mono() + cms, lateBy = () => mono() > by;
     // An abandoned call may still be about to write. Wait for it, inside half the reserve, so that the release comes AFTER it.
     if ([...open].some((o) => o.writes)) { let timer = null; await Promise.race([Promise.all([...open].filter((o) => o.writes).map((o) => o.done)), new Promise((r) => { timer = setTimeout(r, Math.max(1, Math.min(cms / 2, 2 ** 31 - 1))); })]); clearTimeout(timer); }
-    const NOT = 'not answered in the clean-up reserve';
+    const NOT = 'not answered in the clean-up reserve', latched = [...open].filter((o) => o.writes), hadFrame = frameTouched, hadLink = linkTouched;   // R14
     if (frameTouched) { try { const r = await bounded(Promise.resolve().then(() => d.clearControl()), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('frame control not acknowledged removed: ' + (r?.problem ?? 'no acknowledgement')); else if (lateBy()) problems.push('frame control removed after the clean-up deadline'); else step('control removed (clean-up)'); } catch (e) { problems.push('frame control not removed: ' + String(e?.message || e)); } }
     if (linkTouched) { try { const r = await bounded(Promise.resolve().then(() => d.linkRelease(run)), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('link cut not acknowledged released: ' + (r?.problem ?? 'no acknowledgement')); else if (lateBy()) problems.push('link cut released after the clean-up deadline'); else step('released and acknowledged (clean-up)'); } catch (e) { problems.push('link cut not released: ' + String(e?.message || e)); } }
+    // R14: a writer that was still running at the drain cutoff may have written AFTER the disables above. Wait for it inside
+    // what is left of the reserve. If it settles, every control is disabled and acknowledged ONCE MORE. If it does not, it is
+    // named below and the clean-up is not vouched for.
+    let redone = false;
+    if (latched.length) {
+      let timer = null; await Promise.race([Promise.all(latched.map((o) => o.done)), new Promise((r) => { timer = setTimeout(r, Math.max(1, Math.min(by - mono(), 2 ** 31 - 1))); })]); clearTimeout(timer);
+      if (!latched.some((o) => open.has(o))) {
+        redone = true;
+        try { const r = await bounded(Promise.resolve().then(() => d.clearControl()), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('frame control not acknowledged removed after a late writer: ' + (r?.problem ?? 'no acknowledgement')); else if (lateBy()) problems.push('frame control removed after the clean-up deadline'); } catch (e) { problems.push('frame control not removed after a late writer: ' + String(e?.message || e)); }
+        try { const r = await bounded(Promise.resolve().then(() => d.linkRelease(run)), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('link cut not acknowledged released after a late writer: ' + (r?.problem ?? 'no acknowledgement')); else if (lateBy()) problems.push('link cut released after the clean-up deadline'); } catch (e) { problems.push('link cut not released after a late writer: ' + String(e?.message || e)); }
+      }
+    }
     for (const o of open) if (o.writes) problems.push(`a driver call that writes was abandoned and is still running: ${o.what}. What it writes from here is not accounted for`);
-    rep.cleanup = { ok: problems.length === 0, problems, abandoned: [...open].map((o) => o.what) };
+    rep.cleanup = { ok: problems.length === 0, problems, abandoned: [...new Set([...latched, ...open].map((o) => o.what))], redone };
     if (!rep.cleanup.ok) { rep.priorOutcome = rep.outcome; rep.outcome = 'cleanup-failed'; }
     if (rep.outcome === null) rep.outcome = 'error';
     rep.elapsedMs = mono() - m0; rep.boundMs = bound;
@@ -386,7 +429,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   }
 }
 
-const ENDS_SHEET = new Set(['stopped', 'error', 'separation-broken', 'cleanup-failed', 'release-unverified', 'deadline', 'foreign-root']);
+const ENDS_SHEET = new Set(['stopped', 'error', 'separation-broken', 'cleanup-failed', 'release-unverified', 'deadline', 'foreign-root', 'cut-unverified', 'control-lost']);
 
 /**
  * The whole sheet. Refuses without a clean preflight.
@@ -398,7 +441,7 @@ export async function runSheet(sheet, d, { now = () => Date.now(), mono = () => 
   const out = { startedAt: now(), mode, runs: [], ended: null };
   const m0 = mono();
   if (mode === 'real') hard = true;                                    // R13
-  const rest = () => sheet.runs.slice(out.runs.length).map((r) => r.id);
+  const rest = () => (mode === 'real' ? [RUN0] : sheet.runs).slice(out.runs.length).map((r) => r.id);
   const refuse = (problems) => { out.ended = 'refused'; out.problems = problems; out.clearance = { ok: false, why: ['the sheet was refused'] }; return out; };
   if (mode !== 'real' && mode !== 'sim') return refuse([`mode ${mode}: only real and sim exist`]);
   if (!pre || pre.ok !== true) return refuse(pre?.problems ?? ['no preflight']);
@@ -418,26 +461,32 @@ export async function runSheet(sheet, d, { now = () => Date.now(), mono = () => 
     if (!Array.isArray(pre.roster) || pre.roster.length !== 6) p.push('the preflight returned no roster of six relays');
     if (!isId(pre.build)) p.push('the preflight names no build');
     if (sheet.approval && sheet.approval.baseline !== baselineDigest(pre)) p.push('the approval is not of this baseline, build and six slots');
+    if (typeof d.controlCheck !== 'function') p.push('no check of the controls during the hold is wired');
     if (p.length) return refuse(p);
   }
+  // R15: from here real mode reads its own constants and a frozen copy of the roster. The caller's sheet and preflight are not read again.
+  const real = mode === 'real';
+  const runs = real ? [RUN0] : [...sheet.runs], lim = real ? SHEET0 : { wallBudgetMs: sheet.wallBudgetMs, cleanupMs: sheet.cleanupMs, betweenMs: sheet.betweenMs };
+  const roster = !Array.isArray(pre.roster) ? null : real ? freeze(pre.roster.map((r) => ({ name: r.name, id: r.id, side: r.side }))) : pre.roster,   // a sim may redraw its sides per topic; real mode may not
+        runId = isId(pre.runId) ? pre.runId : null;
   try {
-    for (const run of sheet.runs) {
+    for (const run of runs) {
       // The check between runs is a driver like any other: bounded, and a throw from it is an answer.
-      let b = null; const bms = Math.max(1, sheet.betweenMs ?? SHEET0.betweenMs), tb = mono();
+      let b = null; const bms = Math.max(1, lim.betweenMs ?? SHEET0.betweenMs), tb = mono();
       try { b = await bounded(Promise.resolve().then(() => d.betweenRuns()), bms, hard, `not answered in ${bms} ms`); if (!b && mono() - tb > bms) b = `answered after its ${bms} ms`; } catch (e) { b = 'the check between runs failed: ' + String(e?.message || e); }
       if (b) { out.ended = 'stopped'; out.stop = String(b); out.notRun = rest(); break; }
-      if (mono() - m0 + worstCaseMs(run) > sheet.wallBudgetMs) { out.ended = 'budget'; out.notRun = rest(); break; }
-      const r = await runOne(run, d, { now, mono, sleep, hard, roster: pre.roster ?? null });
+      if (mono() - m0 + worstCaseMs(run) > lim.wallBudgetMs) { out.ended = 'budget'; out.notRun = rest(); break; }
+      const r = await runOne(run, d, { now, mono, sleep, hard, roster, runId: real ? runId : null });
       out.runs.push(r);
       if (ENDS_SHEET.has(r.outcome)) { out.ended = r.outcome; out.stop = r.stop ?? r.error ?? r.deadline ?? r.cleanup?.problems ?? r.releaseProblem ?? null; out.notRun = rest(); break; }
-      if (mono() - m0 > sheet.wallBudgetMs) { out.ended = 'over-budget'; out.notRun = rest(); break; }
+      if (mono() - m0 > lim.wallBudgetMs) { out.ended = 'over-budget'; out.notRun = rest(); break; }
       if (run.gate === true && r.gate.ok !== true) { out.ended = 'gate'; out.gateMissing = r.gate.missing; out.notRun = rest(); break; }
       if (run.readback === true) { out.ended = 'readback'; out.notRun = rest(); break; }   // run 0 alone: stop and wait for a new word
     }
     if (!out.ended) out.ended = 'complete';
   } finally {
     // Whatever happened above, ask for both controls gone once more. ONE deadline for the two calls (R10).
-    const problems = [], cms = Math.max(1, sheet.cleanupMs ?? SHEET0.cleanupMs), by = mono() + cms, NOT = 'not answered in the clean-up reserve';
+    const problems = [], lim2 = mode === 'real' ? SHEET0 : sheet, cms = Math.max(1, lim2.cleanupMs ?? SHEET0.cleanupMs), by = mono() + cms, NOT = 'not answered in the clean-up reserve';
     try { const r = await bounded(Promise.resolve().then(() => d.clearControl()), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('frame control: ' + (r?.problem ?? 'no acknowledgement')); else if (mono() > by) problems.push('frame control: removed after the clean-up deadline'); } catch (e) { problems.push('frame control: ' + String(e?.message || e)); }
     try { const r = await bounded(Promise.resolve().then(() => d.linkRelease(null)), by - mono(), hard, NOT); if (r?.acknowledged !== true) problems.push('link cut: ' + (r?.problem ?? 'no acknowledgement')); else if (mono() > by) problems.push('link cut: released after the clean-up deadline'); } catch (e) { problems.push('link cut: ' + String(e?.message || e)); }
     out.finalCleanup = { ok: problems.length === 0, problems }; out.endedAt = now(); out.elapsedMs = mono() - m0;
@@ -447,8 +496,9 @@ export async function runSheet(sheet, d, { now = () => Date.now(), mono = () => 
     if (out.ended !== 'readback') why.push(`the sheet ended as ${out.ended}`);
     if (out.runs.length !== 1 || out.runs[0]?.gate?.ok !== true) why.push('run 0 did not pass its gate');
     if (!out.finalCleanup.ok) why.push('the last clean-up was not acknowledged');
-    if (!(out.elapsedMs <= sheet.wallBudgetMs)) why.push('the sheet ran past its wall budget');
-    const sheetBound = (sheet.runs ?? []).reduce((a, r) => a + worstCaseMs(r) + Math.max(1, sheet.betweenMs ?? SHEET0.betweenMs), 0) + cms;
+    if (!(out.elapsedMs <= lim2.wallBudgetMs)) why.push('the sheet ran past its wall budget');
+    if (out.runs[0] && out.runs[0].cleanup?.ok !== true) why.push("the run's own clean-up was not clean; the sheet's last clean-up is recovery and does not stand in for it");
+    const sheetBound = ((mode === 'real' ? [RUN0] : sheet.runs) ?? []).reduce((a, r) => a + worstCaseMs(r) + Math.max(1, lim2.betweenMs ?? SHEET0.betweenMs), 0) + cms;
     out.boundMs = sheetBound; if (!(out.elapsedMs <= sheetBound)) why.push(`the sheet took ${Math.round(out.elapsedMs)} ms against a bound of ${sheetBound} ms`);
     out.clearance = { ok: why.length === 0, why };
   }

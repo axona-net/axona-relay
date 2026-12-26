@@ -88,7 +88,7 @@ const d = {
   // acknowledged because this process removed the file and made the switch read that it is gone
   clearControl: async () => { if (existsSync(control)) rmSync(control); sw.refresh(); return { acknowledged: !existsSync(control) }; },
   preload: async () => ({ expectedKeys: [] }),                       // nothing before the cut: both roots are born under it
-  linkCut: async () => { await unlink(S.A[0], S.B[0]); },
+  linkCut: async () => { await unlink(S.A[0], S.B[0]); return { acknowledged: !S.A[0].node.synaptome.has(S.B[0].big) }; },   // applied: this process cut it and reads it cut
   separated: async () => !S.A[0].node.synaptome.has(S.B[0].big) && !S.B[0].node.synaptome.has(S.A[0].big),
   writeEachSide: async (run) => {
     for (let k = 1; k <= 3; k++) { await S.A[2].peer.pub(S.desc, { key: `${run.id}:A${k}`, pad: 'x'.repeat(16000) }, { signWith: author }); await wait(150); }
@@ -103,7 +103,10 @@ const d = {
   seatEachSide: async () => { await S.A[2].peer.sub(S.desc, () => {}, {}); await S.B[2].peer.sub(S.desc, () => {}, {}); await wait(300); return {}; },
   suspect: async () => ({ known: true, rebinds: 0, unbound: 0, paths: 0 }),   // in-memory transport: there is no handle to re-bind and the links are the ones this file made
   betweenRuns: async () => null,
-  evidence: async () => ({ complete: true, problems: [], rows: raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t), faultRows: sw.rows().slice(n0) }),
+  // the run's map of round ids, long form to the 8-hex form the fault log writes, built from the rounds this process logged
+  evidence: async () => { const rows = raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t);
+    const corrMap = Object.fromEntries([...new Set(rows.map((r) => r.ctx?.corr).filter((c) => typeof c === 'string' && c))].map((c) => [c, c.slice(0, 8)]));
+    return { complete: true, problems: [], rows, corrMap, faultRows: sw.rows().slice(n0) }; },
   // THE READER IS A PARTICIPANT (Aster 709b3341). Its id is drawn for a stated RANK among the six by distance to the topic
   // (1 closest, 7 farther than all six). The default reader is rank 7 and refuses a root outright. Every participant, the
   // reader included, is counted for a root from the reader's first link until after it has gone. The id union is read from
@@ -146,9 +149,9 @@ const d = {
 console.log('test-controller-sim: the run controller over six real kernel peers (in-memory transport; no socket, no bridge, no relay)');
 const STATED = { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 };   // what run 0 of the sheet states; the sim's reader is NOT all of it
 const sheet = { wallBudgetMs: 400_000, runs: [
-  { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
-  { id: '1', kind: 'delay-200', fault: { dropPct: 0, delayMs: 200 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
-  { id: '2', kind: 'erase-all', fault: { dropPct: 100, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 15_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED },
+  { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, stopGapMs: 70_000, clockSlackMs: 250, reader: STATED },
+  { id: '1', kind: 'delay-200', fault: { dropPct: 0, delayMs: 200 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, stopGapMs: 70_000, clockSlackMs: 250, reader: STATED },
+  { id: '2', kind: 'erase-all', fault: { dropPct: 100, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 15_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, stopGapMs: 70_000, clockSlackMs: 250, reader: STATED },
 ] };
 const out = await runSheet(sheet, d, { pre: PRE, mode: 'sim' });   // preflight is the relays'; the sim has no relay to ask (test-controller.mjs covers it)
 const [r0, r1, r2] = out.runs;
@@ -163,7 +166,7 @@ check('4 RUN 2, EVERY HAND-OVER FRAME ERASED: the run ends as TIMEOUT at its 15 
   r2?.outcome === 'timeout' && r2.edgeToRootMs == null && r2.timeoutAt === 'no single root' && (r2.fault.erasure?.frames || 0) >= 1 && (r2.fault.delay?.frames || 0) === 0 && r2.completedUnderFault === 0 && !existsSync(control), JSON.stringify(brief(r2)));
 for (const r of out.runs) console.log(`     observed run ${r.id} (${r.kind}): ${r.outcome}; to one root ${r.edgeToRootMs} ms (assisted, in-process); rounds ${r.rounds?.length} (completed under the fault ${r.completedUnderFault}, after it ${r.completedAfterFault}; discarded at removal ${r.discardedAtRemoval}); delayed ${r.fault?.delay?.frames ?? 0}, erased ${r.fault?.erasure?.frames ?? 0}; replica frames ${r.replicaFrames}, ordinary sync frames ${r.syncFrames}; reader ${JSON.stringify(r.reconcile)}`);
 // A READER THAT CAN CHANGE OWNERSHIP, AS ITS OWN CASE: rank 2 (closer than five of the six, farther than the root) and able to serve.
-const out2 = await runSheet({ wallBudgetMs: 300_000, runs: [{ id: 'rank2', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, reader: STATED, readerRank: [2, 3], readerServes: true }] }, d, { pre: PRE, mode: 'sim' });
+const out2 = await runSheet({ wallBudgetMs: 300_000, runs: [{ id: 'rank2', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, cutMs: 1500, checkMs: 500, budgetMs: 60_000, settleMs: 2000, cleanMs: 1000, probeMs: 35_000, expectedMessages: 4, stopGapMs: 70_000, clockSlackMs: 250, reader: STATED, readerRank: [2, 3], readerServes: true }] }, d, { pre: PRE, mode: 'sim' });
 const q = out2.runs[0], claim = q?.reconcile && (q.reconcile.readerHeldRoot === true || q.reconcile.rootsDuringReplay !== 1 || q.reconcile.rootsAfterReader !== 1);
 check('5 A CLOSE READER THAT CAN SERVE IS COUNTED: the reader is drawn at rank 2 or 3 (closer to the topic than at least four of the six, farther than the root) and left able to take a root. Whatever it does is in the report: its rank, whether it held a root, the roots counted across all seven while it read and the roots left after it went. IF any second claim was seen, the gate names it; a full replay does not hide it',
   [2, 3].includes(q?.reconcile?.readerRank) && q.reconcile.readerServes === true && typeof q.reconcile.readerHeldRoot === 'boolean' && Number.isInteger(q.reconcile.rootsDuringReplay) && (!claim || q.gate.missing.some((m) => m.includes('no second root'))), JSON.stringify(brief(q)));

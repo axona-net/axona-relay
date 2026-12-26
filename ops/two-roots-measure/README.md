@@ -481,3 +481,34 @@ malformed entry used to cut the well-formed ones. It now reads `invalid` and cut
   Two survived the first pass (the round's offer outside the window; a short id fitting two
   relays) and each got a case.
 - `test-controller-invariants.mjs` takes a seed COUNT as its first argument, not a path.
+
+## Controller revision 5 (returned by Aster cb76b734, 52d427f6; cleared by Orion f2738d55), 2026-12-26
+
+Revision 4 was returned before any live trial. Every case reproduced here against
+`59e9506` first, and each is a check in `test-controller-r5.mjs` (8 checks).
+
+| Case | Revision 4 did | Revision 5 does |
+|---|---|---|
+| A link cut that asked its token, then landed after the release disabled the cut | `deadline`, clean-up ok, link still cut | A writer still running at the drain cutoff is latched. When it settles, both disables are asked and acknowledged AGAIN. If it never settles, `cleanup-failed` |
+| The sheet's run changed during the check between runs | Ran a 1 ms cut with a 15% drop and cleared | Real mode executes `RUN0`, `SHEET0` and a frozen copy of the roster. The caller's objects are not read after the comparison |
+| A control missing or invalid during the hold | Not asked | `controlCheck` is asked at every poll of the hold. Not ok ends the run as `control-lost`. Real mode refuses a sheet with no such driver |
+| Long gaps between stop checks | Not measured | The longest gap is measured; the gate needs it inside `stopGapMs` (70 s in run 0) |
+| Frame rows anywhere in the window | Counted, also when marked another run or with a one-character round id | A row must carry this run's id, a round id of 8 hex or more that the run's `corrMap` resolves to ONE round, and a time inside that round's offer-to-completion span, give or take `clockSlackMs` (250 ms in run 0) |
+| A sole winner on the wrong side; a stranger's root after the release | Passed | EVERY root snapshot is checked against the six. `foreign-root` |
+| A linkCut that answers "not applied" | The hold started | `cut-unverified`, before the hold |
+
+The sheet's last clean-up is recovery. A run whose own clean-up was not clean is not made
+clean by it, and clearance says so.
+
+NEW in `RUN0`: `stopGapMs` 70 s, `clockSlackMs` 250 ms. Both are proposals.
+
+NEW driver contract: `linkCut` answers `{acknowledged:true}`; `controlCheck()` answers
+`{ok:true}`; `evidence()` returns `corrMap` (full round id to the 8-hex form both logs
+write) and rows that carry `runId`. No real driver exists yet for any of them.
+
+NOT DONE: a run-scoped log STREAM is not enforced by the controller, only the row's run id.
+No order is asked between a frame and the first edge, on Aster's word: the edge is seen by a
+poll. A sim may redraw its sides per topic; real mode freezes them.
+
+Mutants: 13 of the new rules. Two survived a first pass (a one-character round id that the
+map does name; the clearance line for the run's own clean-up) and each got a case.

@@ -72,8 +72,8 @@ const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.
   check('G0 THE WELL-FORMED RUN STILL PASSES: every piece of evidence present, gate open, release to edge 4 000 ms and edge to root 3 000 ms',
     full.rep.outcome === 'converged' && full.rep.gate.ok === true && full.rep.releaseToEdgeMs === 4000 && full.rep.edgeToRootMs === 3000 && full.rep.withinBound === true && full.rep.twoWayRound === 'c1c1c1c1', J([full.rep.outcome, names(full.rep.gate), full.rep.releaseToEdgeMs, full.rep.edgeToRootMs]));
   const same = await one({ ids: [B_ID, B_ID] });
-  check('G1 [A] THE SAME ROOT ID ON BOTH SIDES IS NOT A SPLIT: two root rows, one per side, carrying one id end the run as no-split with its gate shut. Nothing is released as a measurement',
-    same.rep.outcome === 'no-split' && same.rep.gate.ok === false && same.rep.rootIdsDistinct === false, J([same.rep.outcome, same.rep.gate.ok]));
+  check('G1 [A] THE SAME ROOT ID ON BOTH SIDES IS NOT A SPLIT: two root rows, one per side, carrying one id end the run with its gate shut (as foreign-root since revision 5: one of the two claims is on a side that relay is not on). Nothing is released as a measurement',
+    same.rep.outcome === 'foreign-root' && same.rep.gate.ok === false && same.rep.cleanup.ok === true, J([same.rep.outcome, same.rep.gate.ok]));
   const flip = await one({ soleFlip: true });
   check('G2 [A] THE FIRST SOLE SAMPLE IS THE ONE WATCHED: the first single-root sample names root A and every later sample names root B. The run is unstable, its gate shut, and the id kept is A',
     flip.rep.outcome === 'unstable' && flip.rep.gate.ok === false && flip.rep.soleRoot === A_ID && flip.rep.stable === false, J([flip.rep.outcome, flip.rep.soleRoot, flip.rep.gate.ok]));

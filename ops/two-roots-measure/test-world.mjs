@@ -11,7 +11,7 @@ export const READER = { rank: 7, serves: false, sameRegion: true, fullMesh: true
 // A clean preflight result for the sheet cases.
 export const PRE = { ok: true, problems: [], runId: 'r'.repeat(24), build: 'abc', roster: ROSTER };
 const s10 = (x) => String(x).slice(0, 10);
-export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500, expectedMessages: 3, reader: READER };
+export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500, expectedMessages: 3, stopGapMs: 70_000, clockSlackMs: 250, reader: READER };
 export const CLEANUPS = new Set(['clearControl', 'linkRelease']);
 export const rng = (seed) => { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; };
 
@@ -19,7 +19,7 @@ export function world(o = {}) {
   const w = { t: 0, log: [], frameOn: false, linkCut: false, stoppedAt: null, firstSole: false, sawChange: false, releasedAt: null,
     stopAtCall: null, stopIn: null, throwAt: null, breakAt: null, splits: true, sides: ['A', 'B'], ids: [A_ID, B_ID], edgeAfterMs: 4000, healAfterMs: 3000, flapAtMs: null, assisted: false,
     ackRelease: true, releaseThrows: false, clearThrows: false, finalReleaseNack: false, evidenceComplete: true, rows: true, roundsDiffer: false, reconcileOk: true,
-    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, soleFlip: false, costMs: {}, ...o };
+    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, cutNack: false, controlLostAt: null, rowRunId: 'r'.repeat(24), noCorrMap: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, soleFlip: false, costMs: {}, ...o };
   let calls = 0, soleReads = 0;
   // every driver call: counted, logged, may cost time (costMs[name]), may throw, may be where a stop first becomes visible (stopIn)
   const call = (name) => { calls++; w.log.push(name); if (w.costMs[name]) w.t += w.costMs[name]; if (w.stopIn === name) w.stopNow = true; if (w.throwAt === name) throw new Error(`${name} failed`); };
@@ -44,7 +44,8 @@ export function world(o = {}) {
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
     preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },
-    linkCut: async () => { w.linkCut = true; w.linkCutEver = true; w.cutAt = T(); w.releasedAt = null; w.wrote = false; call('linkCut'); },
+    linkCut: async () => { w.linkCutEver = true; w.cutAt = T(); w.releasedAt = null; w.wrote = false; call('linkCut'); if (w.cutNack) return { acknowledged: false, problem: 'b2-2 did not apply the cut' }; w.linkCut = true; return { acknowledged: true }; },
+    controlCheck: async () => { call('controlCheck'); return w.controlLostAt !== null && T() - w.cutAt >= w.controlLostAt ? { ok: false, problem: 'b1-3 reads its link control as missing' } : { ok: true }; },
     separated: async () => { call('separated'); return !(w.breakAt !== null && T() - w.cutAt >= w.breakAt); },
     writeEachSide: async () => { call('writeEachSide'); w.wrote = true; return w.noWrites ? { keys: [], bySide: { A: [], B: [] } } : { keys: ['r:A', 'r:B'], bySide: { A: ['r:A'], B: ['r:B'] } }; },
     seatEachSide: async () => { call('seatEachSide'); w.wrote = true; return {}; },
@@ -59,9 +60,10 @@ export function world(o = {}) {
       const CA = C + 'aa', CB = C + 'bb', obs = (c, dt) => [{ t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TOPIC, corr: c }, relay: 'b2-1' }];
       const from = w.shortFrom ? A_ID.slice(0, 6) : s10(A_ID);
       return { complete: w.evidenceComplete, problems: w.evidenceComplete ? [] : ['b2-2: observation log not readable'],
+        corrMap: w.noCorrMap ? undefined : (w.corrAmbiguous ? { [CA]: C, [CB]: C } : { [C]: C, [C2 + 'ff']: C2 }),
         rows: !w.rows ? [] : w.corrAmbiguous ? [...obs(CA, 0), ...obs(CB, 1)] : obs(C, 0),
         // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
-        faultRows: w.rows ? [{ at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
+        faultRows: w.rows ? [{ runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
     reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1, ...GOOD_READER }; },
     betweenRuns: async () => { w.log.push('betweenRuns'); return w.betweenProblem ?? null; },
   };
