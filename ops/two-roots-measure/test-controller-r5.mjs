@@ -66,10 +66,10 @@ console.log('test-controller-r5: the cases returned on revision 4');
   const otherRun = await one({ rowRunId: 'another-run' }), noRunId = await rows((e) => { for (const r of e.faultRows) delete r.runId; });
   const corr1 = await rows((e) => { for (const r of e.faultRows) r.corr = r.corr.slice(0, 1); }), corr7 = await rows((e) => { for (const r of e.faultRows) r.corr = r.corr.slice(0, 7); });
   const noMap = await one({ noCorrMap: true }), twoFull = await one({ corrAmbiguous: true });
-  // a map that DOES resolve a one-character id to one round: still refused, because one character cannot name a round
-  const mapped1 = await rows((e) => { const full = Object.keys(e.corrMap)[0]; e.corrMap = { [full]: 'c' }; for (const r of e.faultRows) r.corr = 'c'; });
+  // one full id that a one-character id is the start of, on both streams: still refused, because one character cannot name a round
+  const mapped1 = await rows((e) => { e.fullRounds = ['c'.repeat(32)]; for (const r of e.faultRows) r.corr = 'c'; for (const o of e.rows) o.ctx.corr = 'c'; });
   check('4 [A] A FRAME ROW COUNTS ONLY FOR ITS OWN ROUND OF ITS OWN RUN: rows of this run, with an 8-hex round id the run\'s map resolves to one round, stamped inside that round\'s offer-to-completion span, open the item; so does a row 200 ms before the offer, inside the 250 ms slack. Shut: both stamps 1 ms after the release (four seconds before the round), 251 ms before the offer, 251 ms after the completion, rows marked another run, rows marked no run, a round id of one character, of seven, of one character even when the map names it, no map from short ids to full, and a short id that two full ids share',
-    ok.rep.twoWayFrames === true && ok.rep.gate.ok === true && ok.rep.twoWayWindow.mapped === true && ok.rep.twoWayWindow.runBound === true && inSlack.rep.twoWayFrames === true
+    ok.rep.twoWayFrames === true && ok.rep.gate.ok === true && ok.rep.twoWayWindow.fullRounds === 2 && ok.rep.twoWayWindow.runBound === true && inSlack.rep.twoWayFrames === true
     && [beforeEdge, beforeOffer, afterDone, otherRun, noRunId, corr1, corr7, noMap, twoFull, mapped1].every(miss), J({ ok: [ok.rep.twoWayFrames, ok.rep.gate.missing], shut: [beforeEdge, beforeOffer, afterDone, otherRun, noRunId, corr1, corr7, noMap, twoFull].map((x) => x.rep.twoWayFrames), slack: inSlack.rep.twoWayFrames }));
 }
 

@@ -37,7 +37,8 @@ export function world(o = {}) {
     if (w.soleFlip) { soleReads++; return [{ id: soleReads === 1 ? A_ID : B_ID, side: soleReads === 1 ? 'A' : 'B' }]; }
     return [{ id: B_ID, side: 'B' }];
   };
-  const C = 'c1c1c1c1', C2 = 'c2c2c2c2';
+  // round ids as the logs write them (8 hex) and as they are (32 hex): F begins with C, F2 with C2
+  const C = 'c1c1c1c1', C2 = 'c2c2c2c2', F = C + 'af'.repeat(12), F2 = C2 + 'af'.repeat(12);
   const d = {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
     topic: async () => { call('topic'); return { prefix: TOPIC }; },
@@ -57,11 +58,12 @@ export function world(o = {}) {
     // offerEarly puts only the round's OFFER before the release, completeEarly only its COMPLETION. rowsAt 'before-release' puts every row before the release; 'after-removal' puts them at the read, after the control went.
     evidence: async () => { call('evidence'); if (w.hangAt === 'evidence') return new Promise(() => {}); if (w.lateMs) await new Promise((r) => setTimeout(r, w.lateMs));
       const t0 = w.rowsAt === 'before-release' ? (w.cutAt ?? 0) + 10 : w.rowsAt === 'after-removal' ? T() - 400 : (w.releasedAt ?? 0) + w.edgeAfterMs + 100;
-      const CA = C + 'aa', CB = C + 'bb', obs = (c, dt) => [{ t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TOPIC, corr: c }, relay: 'b2-1' }];
+      const CA = C + 'aa'.repeat(12), CB = C + 'bb'.repeat(12), obs = (c, dt) => [{ runId: w.rowRunId, t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TOPIC, corr: c }, relay: 'b2-1' }];
       const from = w.shortFrom ? A_ID.slice(0, 6) : s10(A_ID);
       return { complete: w.evidenceComplete, problems: w.evidenceComplete ? [] : ['b2-2: observation log not readable'],
-        corrMap: w.noCorrMap ? undefined : (w.corrAmbiguous ? { [CA]: C, [CB]: C } : { [C]: C, [C2 + 'ff']: C2 }),
-        rows: !w.rows ? [] : w.corrAmbiguous ? [...obs(CA, 0), ...obs(CB, 1)] : obs(C, 0),
+        // the FULL ids of the run's rounds, captured before they were cut. With corrAmbiguous two full ids share the 8 hex the logs write.
+        fullRounds: w.noCorrMap ? undefined : (w.corrAmbiguous ? [CA, CB] : [F, F2]), sources: Object.fromEntries(ROSTER.map((r) => [r.name, 'obs'])),
+        rows: !w.rows ? [] : obs(C, 0),
         // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
         faultRows: w.rows ? [{ runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
     reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1, ...GOOD_READER }; },

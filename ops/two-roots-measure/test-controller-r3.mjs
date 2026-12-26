@@ -70,7 +70,7 @@ const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.
 {
   const full = await one({});
   check('G0 THE WELL-FORMED RUN STILL PASSES: every piece of evidence present, gate open, release to edge 4 000 ms and edge to root 3 000 ms',
-    full.rep.outcome === 'converged' && full.rep.gate.ok === true && full.rep.releaseToEdgeMs === 4000 && full.rep.edgeToRootMs === 3000 && full.rep.withinBound === true && full.rep.twoWayRound === 'c1c1c1c1', J([full.rep.outcome, names(full.rep.gate), full.rep.releaseToEdgeMs, full.rep.edgeToRootMs]));
+    full.rep.outcome === 'converged' && full.rep.gate.ok === true && full.rep.releaseToEdgeMs === 4000 && full.rep.edgeToRootMs === 3000 && full.rep.withinBound === true && /^c1c1c1c1[0-9a-f]{24}$/.test(full.rep.twoWayRound), J([full.rep.outcome, names(full.rep.gate), full.rep.releaseToEdgeMs, full.rep.edgeToRootMs]));
   const same = await one({ ids: [B_ID, B_ID] });
   check('G1 [A] THE SAME ROOT ID ON BOTH SIDES IS NOT A SPLIT: two root rows, one per side, carrying one id end the run with its gate shut (as foreign-root since revision 5: one of the two claims is on a side that relay is not on). Nothing is released as a measurement',
     same.rep.outcome === 'foreign-root' && same.rep.gate.ok === false && same.rep.cleanup.ok === true, J([same.rep.outcome, same.rep.gate.ok]));

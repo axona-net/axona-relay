@@ -537,3 +537,26 @@ six. A cut asked with a token that is no longer live writes neither file.
 NOT YET: the frame-control half. `fault-switch.mjs` writes its status once, at install, and
 does not report what it read afterwards, so a removal cannot be acknowledged from a file
 today. It needs the change the link cut got in revision 4.
+
+## Controller revision 6 (returned by Aster 792e74b8, f3766708, f14ff35a), 2026-12-26
+
+Revision 5 was returned on the evidence rows, the stop gap, a root with no side, and the
+controls after the hold. Every check of `test-controller-r6.mjs` (7) was red against
+`af24406` before the controller changed.
+
+| Case | Revision 5 did | Revision 6 does |
+|---|---|---|
+| A stale offer or completion row of another run | Stretched the round's span; frames outside the real round counted and the run cleared | BOTH streams are bound to this run, a roster relay and the topic BEFORE scoring. A row that is not, is not read |
+| Two offers, or two completions, of one round | The earliest and the latest were taken | One of each makes a span. Two of either makes none |
+| A relay whose rows came from its whole-second log | Could open a 250 ms item | `evidence().sources` must say `obs` for all six |
+| A short round id | Resolved through a map the driver supplied, short to short included | The driver supplies the FULL ids (`fullRounds`, 32 hex, a dated id with its suffix). The 8-hex form is derived here. One full id must begin with the short one |
+| Stop gap | Measured from the END of one check to the start of the next: 80 s read as 40 | From one request to the next, the check's own time included |
+| A root that states no side | Passed when it was also not in the roster | A root needs a roster member AND a stated side that matches |
+| The controls after the hold | Not asked | Asked before the release and at every poll until the frame control is removed |
+
+The six-peer sim captures no full round id, and says so: its gate is now shut on four items.
+Where the full id is captured on a real relay is NOT built: both logs write 8 hex today
+(Aster's reading of `mergeMachine.js` 91, 590, 618, 1428; not read here).
+
+Mutants: 12 of the new rules, one survivor on the first pass (no control check in the edge
+wait: the next wait caught the loss two seconds late), given a case.

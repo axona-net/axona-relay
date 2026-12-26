@@ -260,7 +260,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   const track = (what, fn, writes) => { const o = { what, writes }; const p = Promise.resolve().then(fn); o.done = p.then(() => { open.delete(o); }, () => { open.delete(o); }); open.add(o); return p; };
   const one = async (what, fn, writes = false) => { const t = mono(), left = deadlineAt - t, capped = callMs < left; const out = await bounded(track(what, fn, writes), Math.min(left, callMs), hard, what, capped ? callMs : null); if (mono() - t > callMs) throw new Deadline(what, callMs); return out; };
   let lastStop = m0, maxStopGap = 0;                                   // R18
-  const guard = async () => { if (stopped) throw new Stop(stopped); const g = mono() - lastStop; if (g > maxStopGap) maxStopGap = g; const s = await one('the stop check', () => d.stopCheck()); lastStop = mono(); if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
+  const guard = async () => { if (stopped) throw new Stop(stopped); const at = mono(), g = at - lastStop; if (g > maxStopGap) maxStopGap = g; lastStop = at; const s = await one('the stop check', () => d.stopCheck()); const own = mono() - at; if (own > maxStopGap) maxStopGap = own;   // from one REQUEST to the next, the check's own time included
+    if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
   // EVERY driver call of the measurement goes through here: a stop is asked first, and the bound is read after.
   const ask = async (what, fn, writes = false) => { await guard(); due(what); const out = await one(what, fn, writes); due(what); return out; };
   const member = (id) => (Array.isArray(roster) ? roster.find((r) => r.id === id) ?? null : null);
@@ -278,8 +279,9 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     }
   };
   class Foreign extends Error {}
+  class ControlLost extends Error {}
   // R16: with a roster, EVERY snapshot is checked. A root that is not one of the six on its own side ends the run.
-  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); if (Array.isArray(roster)) for (const x of r) if (member(x.id)?.side !== x.side) throw new Foreign(`a root (${p10(x.id)}, side ${x.side ?? 'unsaid'}) is not a relay of the roster on its own side`); return r; };
+  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); if (Array.isArray(roster)) for (const x of r) if ((x.side !== 'A' && x.side !== 'B') || member(x.id)?.side !== x.side) throw new Foreign(`a root (${p10(x.id)}, side ${x.side ?? 'unsaid'}) is not a relay of the roster on its own side`); return r; };
   try {
     if (typeof d.stopCheck !== 'function') throw new Error('no stop driver: a run with nothing that can stop it is not started');
     if (!Number.isFinite(bound) || !(bound > 0)) throw new Error('the run has no finite bound');
@@ -293,6 +295,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // R16: the cut is APPLIED at every relay, said by the driver, or there is no hold.
     if (cutAck?.acknowledged !== true) { rep.outcome = 'cut-unverified'; rep.cutProblem = cutAck?.problem ?? 'the cut was not acknowledged applied at every relay'; return rep; }
     let controlLost = null;
+    // asked at every poll from the cut to the removal of the frame control, not only in the hold (Aster f3766708)
+    const controls = async () => { if (typeof d.controlCheck !== 'function' || !frameTouched) return; const c = await d.controlCheck(run); if (c?.ok !== true) throw new ControlLost(c?.problem ?? 'a control could not be read as written'); };
     const hold = await waitFor('the cut hold', async () => { if (typeof d.controlCheck === 'function') { const c = await d.controlCheck(run); if (c?.ok !== true) { controlLost = c?.problem ?? 'a control could not be read as written'; return true; } } return !(await d.separated()); }, run.cutMs, run.checkMs ?? 1000, { anyTime: true });
     rep.controlWatched = typeof d.controlCheck === 'function';
     if (controlLost !== null) { rep.outcome = 'control-lost'; rep.controlProblem = controlLost; rep.afterMs = hold.ms; return rep; }
@@ -314,22 +318,23 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // R12: with a roster, a root that is not one of the six on its own side is another node's root. The run measures nothing.
     const inRoster = Array.isArray(roster) ? true : null;                // rootsNow has already refused any other
     step('two roots read, one per side');
+    await ask('the controls before the release', controls);          // both controls as written, through the read of the split
     const rel = await ask('the release', () => d.linkRelease(run), true); rep.releasedAt = now();
     if (rel?.acknowledged !== true) { rep.outcome = 'release-unverified'; rep.releaseProblem = rel?.problem ?? 'not acknowledged at every relay'; return rep; }
     linkTouched = false; rep.assisted = rel.assisted === false ? false : rel.assisted === true ? true : null;   // R4: said, or unknown
     step('released and acknowledged', { assisted: rep.assisted });
     // FIRST the edge, THEN the root: two separate times.
     if (typeof d.edgeRestored !== 'function') rep.releaseToEdgeMs = null;
-    else { const e = await waitFor('the first edge', () => d.edgeRestored(), run.edgeBudgetMs ?? run.budgetMs, run.pollMs ?? 250); rep.releaseToEdgeMs = e.ok ? e.ms : null; if (!e.ok) { rep.outcome = 'timeout'; rep.timeoutAt = 'no edge between the groups'; } else step('first edge restored', { ms: e.ms }); }
+    else { const e = await waitFor('the first edge', async () => { await controls(); return d.edgeRestored(); }, run.edgeBudgetMs ?? run.budgetMs, run.pollMs ?? 250); rep.releaseToEdgeMs = e.ok ? e.ms : null; if (!e.ok) { rep.outcome = 'timeout'; rep.timeoutAt = 'no edge between the groups'; } else step('first edge restored', { ms: e.ms }); }
     if (rep.outcome !== 'timeout') {
       // R5: the sample that first shows one root is the one kept. It is not read again.
       let sole = null;
-      const one = await waitFor('one root', async () => { const r = await rootsNow(); if (r.length === 1 && isId(r[0].id)) { sole = r[0].id; return true; } return false; }, run.budgetMs, run.pollMs ?? 250);
+      const one = await waitFor('one root', async () => { await controls(); const r = await rootsNow(); if (r.length === 1 && isId(r[0].id)) { sole = r[0].id; return true; } return false; }, run.budgetMs, run.pollMs ?? 250);
       if (!one.ok) { rep.outcome = 'timeout'; rep.timeoutAt = 'no single root'; }
       else {
         rep.edgeToRootMs = one.ms; step('one root', { ms: rep.edgeToRootMs });
         let steady = true;
-        const watch = (what, ms) => waitFor(what, async () => { const r = await rootsNow(); if (r.length !== 1 || r[0].id !== sole) { steady = false; return true; } return false; }, ms, run.pollMs ?? 250, { anyTime: true });
+        const watch = (what, ms) => waitFor(what, async () => { await controls(); const r = await rootsNow(); if (r.length !== 1 || r[0].id !== sole) { steady = false; return true; } return false; }, ms, run.pollMs ?? 250, { anyTime: true });
         let settled = null, clean = null;
         if (run.settleMs > 0) { settled = await watch('the settle', run.settleMs); step('settled under the fault'); }
         if (steady) { await removeControl(); if (run.cleanMs > 0) { clean = await watch('the clean interval', run.cleanMs); step('clean interval'); } }
@@ -344,35 +349,45 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // EVIDENCE. A run is scored whatever its outcome, and every gap in the evidence is carried.
     const ev = await ask('the evidence', () => d.evidence(run));
     rep.evidenceComplete = ev?.complete === true; rep.evidenceProblems = ev?.problems ?? ['the evidence driver returned nothing'];
-    const rows = ev?.rows ?? [], fault = (ev?.faultRows ?? []).filter((r) => r.topic === topic.prefix);
+    // R19 (revision 6). BOTH streams are bound before anything is scored: a row is of THIS run (when the run has an id), from a
+    // relay of the roster (when there is one), of this topic. A row that is not, is not read: it cannot stretch a round, and it
+    // cannot make one.
+    const names = Array.isArray(roster) ? new Set(roster.map((r) => r.name)) : null;
+    const mineRow = (r, relay) => (runId === null || r.runId === runId) && (names === null || relay === undefined || names.has(relay));
+    // ROUND IDENTITY. Both logs write the first 8 hex of a round id that is 32 hex long, so a short id proves nothing by itself.
+    // The evidence carries the FULL ids of this run's rounds, captured before they were cut (ev.fullRounds). Each must be 32 hex
+    // (a dated id carries a suffix after a dash). Its own first 8 hex is derived HERE, not taken from anyone's map. A short id
+    // resolves when exactly one full id of the run begins with it. Anything else is unresolved, and unresolved is unproven.
+    const FULL = /^[0-9a-f]{32}(-[0-9a-z]{1,11})?$/, fulls = [...new Set((Array.isArray(ev?.fullRounds) ? ev.fullRounds : []).filter((c) => typeof c === 'string' && FULL.test(c)))];
+    const fullOf = (c) => { if (typeof c !== 'string' || !/^[0-9a-f]{8,}/.test(c)) return null; if (fulls.includes(c)) return c; if (!/^[0-9a-f]{8}$/.test(c)) return null; const m = fulls.filter((f) => f.startsWith(c)); return m.length === 1 ? m[0] : null; };
+    const rawRows = ev?.rows ?? [];
+    // a kernel row keeps its place in the score whatever its round id; its id is replaced by the full one when that is known
+    const rows = rawRows.filter((r) => mineRow(r, r.relay)).map((r) => (isId(r.ctx?.corr) && fullOf(r.ctx.corr) ? { ...r, ctx: { ...r.ctx, corr: fullOf(r.ctx.corr) } } : r));
+    const fault = (ev?.faultRows ?? []).filter((r) => r.topic === topic.prefix && mineRow(r, undefined));
     const rounds = scoreRounds(rows).filter((r) => r.topic === topic.prefix);
     rep.rounds = rounds; rep.summary = summarize(rounds); rep.fault = faultSummary(fault);
+    rep.rowsRead = { observations: rows.length, notOfThisRun: rawRows.length - rows.length, fullRounds: fulls.length };
     rep.discardedAtRemoval = rep.fault.delay.discarded;
     const late = new Set(rows.filter((r) => r.ctx?.topic === topic.prefix && r.ev === 'merge-complete' && r.t >= (rep.controlRemovedAt ?? Infinity)).map((r) => r.ctx.corr));
     const doneUnder = rounds.filter((r) => r.end === 'complete' && !late.has(r.corr));
     rep.completedAfterFault = late.size; rep.completedUnderFault = doneUnder.length;
-    // Both directions between the TWO ROOTS, on ONE round that completed under the control. A frame counts when it left: passed, or released from a delay.
-    // R12: counted only INSIDE this run's window, from the acknowledged release to the control removal. The round's own offer and
-    // completion must both fall in it. A short node id must name one roster member; a short round id must name one round.
-    // "pass" and "release" say a frame was SENT. That it arrived is shown by the round completing, not by the row.
+    // Both directions between the TWO ROOTS, on ONE round that completed under the control. "pass" and "release" say a frame was
+    // SENT. That it arrived is shown by the round completing, not by the row.
     const [ra, rb] = two.map((r) => r.id), w0 = rep.releasedAt, w1 = rep.controlRemovedAt;
     const inWin = (t) => Number.isFinite(t) && Number.isFinite(w0) && Number.isFinite(w1) && t >= w0 && t <= w1;
-    const mine = rows.filter((r) => r.ctx?.topic === topic.prefix && isId(r.ctx?.corr)), corrs = [...new Set(mine.map((r) => r.ctx.corr))];
-    const roundOf = (short) => { if (!isId(short)) return null; const m = corrs.filter((c) => c === short || c.startsWith(short)); return m.length === 1 ? m[0] : null; };
-    const whole = doneUnder.map((r) => r.corr).filter((c) => mine.some((r) => r.ctx.corr === c && r.ev === 'merge-offer' && inWin(r.t)) && mine.some((r) => r.ctx.corr === c && r.ev === 'merge-complete' && inWin(r.t)));
+    const mine = rows.filter((r) => r.ctx?.topic === topic.prefix && isId(r.ctx?.corr));
+    const slack = Number.isFinite(run.clockSlackMs) ? run.clockSlackMs : 0;
+    // THE SPAN of a round: ONE offer row and ONE completion row, both inside the window. Two of either and no span can be named.
+    let ambiguousRounds = 0;
+    const span = (c) => { const o = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-offer'), k = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-complete'); if (o.length > 1 || k.length > 1) { ambiguousRounds++; return null; } return o.length === 1 && k.length === 1 && inWin(o[0].t) && inWin(k[0].t) && o[0].t <= k[0].t ? [o[0].t - slack, k[0].t + slack] : null; };
+    const spans = new Map(doneUnder.map((r) => r.corr).filter((c) => fulls.includes(c)).map((c) => [c, span(c)]).filter(([, sp]) => sp !== null));
+    // A 250 ms slack needs millisecond rows: every relay's kernel rows must have come from its observation log, and the evidence must say so.
+    const msSources = !!ev?.sources && typeof ev.sources === 'object' && (names === null ? Object.values(ev.sources) : [...names].map((n) => ev.sources[n])).every((x) => x === 'obs') && Object.keys(ev.sources).length > 0;
     const sent = fault.filter((r) => r.corr && r.sync !== true && (r.action === 'pass' || r.action === 'release'));
-    // R17. (a) the row is of THIS run. (b) its round id is at least 8 hex and the run's own map, short form to full, names ONE
-    // round for it: both logs cut round ids to 8 hex, so a set of short ids cannot show that none collide. (c) its time lies
-    // inside that round's own span, offer to completion, give or take the run's clock slack. No order is asked against the
-    // edge: the edge is seen by a poll and a frame may cross before the poll does.
-    const slack = Number.isFinite(run.clockSlackMs) ? run.clockSlackMs : 0, map = ev?.corrMap && typeof ev.corrMap === 'object' ? ev.corrMap : null;
-    const fullOf = (short) => { if (!isId(short) || short.length < 8 || !map) return null; const m = Object.entries(map).filter(([full, sh]) => sh === short || full === short).map(([full]) => full); return m.length === 1 && corrs.includes(m[0]) ? m[0] : null; };
-    const span = (c) => { const o = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-offer').map((r) => r.t), k = mine.filter((r) => r.ctx.corr === c && r.ev === 'merge-complete').map((r) => r.t); return o.length && k.length ? [Math.min(...o) - slack, Math.max(...k) + slack] : null; };
-    const ofRun = (r) => runId === null ? true : r.runId === runId;
-    const left = sent.filter((r) => inWin(r.at) && ofRun(r)).map((r) => { const c = fullOf(r.corr), sp = c ? span(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
-    const both = whole.find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra));
+    const left = sent.filter((r) => inWin(r.at)).map((r) => { const c = fullOf(r.corr), sp = c ? spans.get(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
+    const both = msSources ? [...spans.keys()].find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra)) : undefined;
     rep.twoWayFrames = both !== undefined; rep.twoWayRound = both ?? null;
-    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, mapped: map !== null, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
+    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
     rep.replicaFrames = fault.filter((r) => r.replicate === true).length; rep.syncFrames = fault.filter((r) => r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
     rep.reconcile = await ask('the reconciliation', () => d.reconcile(run, expected, tok), true);   // a reader node joins: a write
@@ -390,10 +405,12 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       rep.suspect = why.length > 0; rep.suspectWhy = why;
     }
     await guard(); due('the end of the run');                           // R1, R6: once more before the run may report
+    { const g = mono() - lastStop; if (g > maxStopGap) maxStopGap = g; }
     rep.maxStopGapMs = maxStopGap; rep.stopGapOk = Number.isFinite(run.stopGapMs) && maxStopGap <= run.stopGapMs;
     return rep;
   } catch (e) {
     if (e instanceof Stop) { rep.outcome = 'stopped'; rep.stop = e.message; }
+    else if (e instanceof ControlLost) { rep.outcome = 'control-lost'; rep.controlProblem = e.message; }
     else if (e instanceof Foreign) { rep.outcome = 'foreign-root'; rep.rosterOk = false; rep.rosterProblem = e.message; }
     else if (e instanceof Deadline) { rep.priorOutcome = rep.outcome; rep.outcome = 'deadline'; rep.deadline = e.cap !== null ? `${e.message} did not answer inside the ${e.cap} ms a single call has` : `the run's bound of ${bound - reserve} ms passed at ${e.message}`; }
     else { rep.outcome = 'error'; rep.error = String(e?.message || e); }
