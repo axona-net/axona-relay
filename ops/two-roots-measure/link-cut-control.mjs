@@ -27,7 +27,7 @@
 import { readFileSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
 import { installLinkCut } from './link-cut.mjs';
 
-export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250 } = {}) {
+export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250, onControl = null } = {}) {
   const st = { want: new Set(), mtime: -2, pairs: [], rows: [], timer: null };
   const row = (r) => { const o = { at: now(), ...r }; st.rows.push(o); if (st.rows.length > 5000) st.rows.shift(); if (logPath) { try { appendFileSync(logPath, JSON.stringify(o) + '\n'); } catch { /* evidence only */ } } };
   const short = (h) => String(h).slice(0, 10);
@@ -38,6 +38,8 @@ export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_
     st.mtime = m;
     if (m !== -1) { try { const c = JSON.parse(readFileSync(controlPath, 'utf8')); if (c && c.enabled === true && Array.isArray(c.cutNodes)) want = new Set(c.cutNodes.filter((h) => typeof h === 'string' && /^[0-9a-f]{66}$/.test(h))); } catch { want = new Set(); } }
     st.want = want; row({ action: 'control', cutNodes: want.size });
+    st.ackAt = now(); st.ackMtime = m;                                  // the acknowledgement: THIS control file, read at THIS time
+    if (onControl) { try { onControl({ ackAt: st.ackAt, controlMtime: m, cutNodes: want.size, meshes: st.pairs.length }); } catch { /* evidence only */ } }
     return true;
   }
   function enforce(pair, via) {
@@ -70,23 +72,26 @@ export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_
     start() { if (!st.timer) { st.timer = setInterval(() => refresh('poll'), pollMs); st.timer.unref?.(); } },
     stop() { if (st.timer) clearInterval(st.timer); st.timer = null; for (const p of st.pairs) { try { p.lc.uninstall(); } catch { /* */ } } st.pairs.length = 0; st.restore?.(); },
     rows: () => st.rows.slice(), meshes: () => st.pairs.length,
-    status: () => ({ meshes: st.pairs.length, cutNodes: st.want.size, cutNames: st.pairs.map((p) => [...p.cut.values()].reduce((n, s) => n + s.size, 0)) }),
+    status: () => ({ meshes: st.pairs.length, ackAt: st.ackAt ?? null, controlMtime: st.ackMtime ?? null, cutNodes: st.want.size, cutNames: st.pairs.map((p) => [...p.cut.values()].reduce((n, s) => n + s.size, 0)) }),
   };
 }
 
 // PRELOAD (node --import): only with TWO_ROOTS_LINK_PRELOAD=1 and a control path. Never stops a relay
 // from starting and never fails in silence: what happened is written to TWO_ROOTS_LINK_STATUS and stderr.
 if (process.env.TWO_ROOTS_LINK_CONTROL && process.env.TWO_ROOTS_LINK_PRELOAD === '1') {
-  const { existsSync } = await import('node:fs'); const { pathToFileURL } = await import('node:url'); const { join } = await import('node:path');
-  const status = (o) => { const r = { at: Date.now(), pid: process.pid, ...o }; if (process.env.TWO_ROOTS_LINK_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_LINK_STATUS, JSON.stringify(r)); } catch { /* evidence only */ } } console.error('[two-roots-link-cut] ' + JSON.stringify(r)); };
+  const { existsSync } = await import('node:fs'); const { pathToFileURL } = await import('node:url'); const { join } = await import('node:path'); const { execFileSync } = await import('node:child_process');
+  const ident = (() => { let startedAt = null; try { startedAt = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8' }).trim() || null; } catch { startedAt = null; } return { slot: process.env.TWO_ROOTS_SLOT || null, runId: process.env.TWO_ROOTS_RUN_ID || null, build: process.env.TWO_ROOTS_BUILD || null, startedAt }; })();   // R7: which slot, run, build and process wrote this
+  const status = (o) => { const r = { at: Date.now(), pid: process.pid, ...ident, ...o }; if (process.env.TWO_ROOTS_LINK_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_LINK_STATUS, JSON.stringify(r)); } catch { /* evidence only */ } } console.error('[two-roots-link-cut] ' + JSON.stringify(r)); };
   try {
     const candidates = [join(process.cwd(), 'vendor/axona-protocol/src/transport/web/webrtc.js'), join(process.cwd(), 'node_modules/@axona/protocol/src/transport/web/webrtc.js')];
     const file = candidates.find((f) => existsSync(f));
     if (!file) status({ installed: false, why: 'no WebRTCTransport module under the working directory' });
     else {
-      const mod = await import(pathToFileURL(file).href); const ctl = createLinkCutControl();
+      let installedRow = null;
+      // every control read rewrites the status: acknowledged, when, and on how many meshes
+      const mod = await import(pathToFileURL(file).href); const ctl = createLinkCutControl({ onControl: (a) => { if (installedRow) status({ ...installedRow, controlAck: true, ...a }); } });
       if (!ctl.attach(mod.WebRTCTransport)) status({ installed: false, why: 'WebRTCTransport has no start or bindPeer to wrap', module: file.replace(process.cwd(), '.') });
-      else { ctl.start(); globalThis.__twoRootsLinkCut = ctl; status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_LINK_CONTROL, note: 'a mesh is attached only when the transport starts; read meshes in the log' }); }
+      else { installedRow = { installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_LINK_CONTROL }; status({ ...installedRow, controlAck: false, meshes: 0, note: 'a mesh is attached only when the transport starts; controlAck, ackAt and meshes are rewritten at every control read' }); ctl.start(); globalThis.__twoRootsLinkCut = ctl; }
     }
   } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }
 }

@@ -216,7 +216,9 @@ if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD =
   const { writeFileSync, existsSync } = await import('node:fs');
   const { pathToFileURL } = await import('node:url');
   const { join } = await import('node:path');
-  const status = (o) => { const row = { at: Date.now(), pid: process.pid, ...o }; if (process.env.TWO_ROOTS_FAULT_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_FAULT_STATUS, JSON.stringify(row)); } catch { /* evidence only */ } } console.error('[two-roots fault-switch] ' + JSON.stringify(row)); };
+  const { execFileSync } = await import('node:child_process');
+  const ident = (() => { let startedAt = null; try { startedAt = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8' }).trim() || null; } catch { startedAt = null; } return { slot: process.env.TWO_ROOTS_SLOT || null, runId: process.env.TWO_ROOTS_RUN_ID || null, build: process.env.TWO_ROOTS_BUILD || null, startedAt }; })();   // R7: which slot, run, build and process wrote this
+  const status = (o) => { const row = { at: Date.now(), pid: process.pid, ...ident, ...o }; if (process.env.TWO_ROOTS_FAULT_STATUS) { try { writeFileSync(process.env.TWO_ROOTS_FAULT_STATUS, JSON.stringify(row)); } catch { /* evidence only */ } } console.error('[two-roots fault-switch] ' + JSON.stringify(row)); };
   try {
     const candidates = [join(process.cwd(), 'vendor/axona-protocol/src/pubsub/AxonaManager.js'), join(process.cwd(), 'node_modules/@axona/protocol/src/pubsub/AxonaManager.js')];
     const file = candidates.find((f) => existsSync(f));

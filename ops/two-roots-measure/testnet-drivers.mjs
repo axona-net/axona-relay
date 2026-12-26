@@ -50,12 +50,16 @@ export function readRunRows({ relays, read, from = -Infinity, to = Infinity, sta
  * The stop conditions asked at every wait. Returns async () => null | reason.
  * manifest: [{ slot, pid, startedAt }]; startOf(pid) -> start-time string or null;
  * health() -> [{ name, code }]; load() -> 1-minute load; zeroRootMs() -> longest open zero-root interval on a probe topic.
+ * ping() -> { sent, received }, optional: WITHOUT it the gateway is checked between runs only, and a sheet must say so.
  */
-export function makeStopCheck({ manifest, startOf, health, requireHealth, load, zeroRootMs = () => 0, userStop = () => false, now = () => Date.now(), sheetStartedAt = now(), loadLimit = 60, loadForMs = 120_000, zeroRootLimitMs = 300_000, sheetLimitMs = 3_600_000 }) {
+export function makeStopCheck({ manifest, startOf, health, requireHealth, load, ping = null, pingEveryMs = 30_000, zeroRootMs = () => 0, userStop = () => false, now = () => Date.now(), sheetStartedAt = now(), loadLimit = 60, loadForMs = 120_000, zeroRootLimitMs = 300_000, sheetLimitMs = 3_600_000 }) {
   // A stop check that cannot fail is not a check: the health results REQUIRED are named, and an empty manifest is refused.
   if (!Array.isArray(requireHealth) || requireHealth.length === 0) throw new Error('makeStopCheck: requireHealth must name at least one health check');
   if (!Array.isArray(manifest) || manifest.length === 0) throw new Error('makeStopCheck: the manifest names no relay');
-  let loadHighSince = null;
+  // A manifest row with no start time cannot tell a relay from whatever reuses its pid.
+  for (const m of manifest) if (!Number.isInteger(m?.pid) || typeof m?.startedAt !== 'string' || !m.startedAt) throw new Error(`makeStopCheck: manifest row ${m?.slot ?? '?'} has no pid or no start time`);
+  if (new Set(manifest.map((m) => `${m.pid} ${m.startedAt}`)).size !== manifest.length) throw new Error('makeStopCheck: two manifest rows name one process');
+  let loadHighSince = null, lastPing = -Infinity;
   return async () => {
     if (await userStop()) return 'David said stop';
     for (const m of manifest) { const s = await startOf(m.pid); if (s === null) return `relay ${m.slot} exited (pid ${m.pid} is gone)`; if (s !== m.startedAt) return `relay ${m.slot} exited (pid ${m.pid} now belongs to another process)`; }
@@ -66,6 +70,8 @@ export function makeStopCheck({ manifest, startOf, health, requireHealth, load, 
     const l = await load();
     if (!Number.isFinite(l)) return 'this Mac\'s load could not be read';
     if (l > loadLimit) { loadHighSince ??= now(); if (now() - loadHighSince >= loadForMs) return `this Mac's load has been above ${loadLimit} for ${Math.round((now() - loadHighSince) / 1000)} s`; } else loadHighSince = null;
+    // IN-RUN gateway check: with `ping` wired, this Mac's own gateway is asked at most every pingEveryMs, and one lost ping is a stop.
+    if (ping && now() - lastPing >= pingEveryMs) { lastPing = now(); const g = await betweenRunsCheck({ ping }); if (g) return g; }
     const z = await zeroRootMs(); if (z > zeroRootLimitMs) return `a probe topic has had no root for ${Math.round(z / 1000)} s`;
     if (now() - sheetStartedAt >= sheetLimitMs) return `${Math.round(sheetLimitMs / 60000)} minutes of sheet have passed`;
     return null;

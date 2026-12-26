@@ -375,3 +375,60 @@ NOT built: the glue to real relay files and probes; the testnet publisher, reade
 root-census drivers; a watchdog that clears the link cut on a relay that is still
 running (today the restore removes the file and restarts the relays). Nothing here has
 touched testnet.
+
+## Controller revision 3 (returned by Aster 51e2b276, c21060d0, 709b3341)
+
+Revision 2 passed its own suites and still let through every case below. Each is now a
+regression in `test-controller-r3.mjs`, and `CONTROLLER=<file> node test-controller-r3.mjs`
+runs the same cases against another revision.
+
+What changed in `controller.mjs`:
+
+- **Identity is a process.** `preflight` takes the run's `manifest` (`slots[name] = { pid, start }`).
+  It needs six different live processes, each with a recorded start, and both status files
+  attesting that slot, pid, start, build and run id. A link-cut acknowledgement must carry a
+  time and be no older than `maxStatusAgeMs` (60 s). It returns the run id.
+- **The first sole sample is the one watched.** It is kept as read and not read again.
+- **Two roots are two ids.** One id on both sides is `no-split`.
+- **Said, or unknown.** `assisted` must be the boolean `false`. A separation check must give
+  the three counts as integers.
+- **Both directions on one round.** A frame from root A to root B and one from B to A, both
+  on a round that completed under the control.
+- **Zero-length watches open no gate.**
+- **The bound is enforced.** `worstCaseMs(run)` less the clean-up reserve is a deadline on a
+  monotonic clock, read after every driver call. Past it the run is `deadline`. With
+  `hard: true` a driver that does not return is abandoned there, and a late answer writes
+  nothing. A wait's answer that arrives after its budget has not met the budget.
+- **A stop is asked before every driver call and before the run reports.** No stop driver, no run.
+- **Real mode is one approved run 0.** `runSheet` defaults to `mode: 'real'`: one run, id `0`,
+  marked `gate` and `readback`, with `sheet.approval = { run: '0', runId, by }` matching the
+  preflight. More runs need `mode: 'sim'`, and a sim sheet's `clearance` is never ok.
+- **A failed last clean-up is the sheet's result:** `cleanup-failed`, clearance refused.
+- **The reader is counted.** The gate needs `readerHeldRoot === false`, one root across every
+  participant while the reader read and after it left, and the id union read from the winner
+  (`unionSource: 'winner'`).
+
+What changed beside it:
+
+- `testnet-drivers.mjs`: `makeStopCheck` takes an optional `ping`, asked inside a run at most
+  every `pingEveryMs`. Without it the gateway is checked between runs only. Manifest rows
+  need a start time and must name different processes.
+- `fault-switch.mjs`, `link-cut-control.mjs`: each preload stamps its status with
+  `TWO_ROOTS_SLOT`, `TWO_ROOTS_RUN_ID`, `TWO_ROOTS_BUILD` and its own `ps` start time. The
+  link cut rewrites its status at every control read with `controlAck`, `ackAt`, `meshes`.
+
+Two things seen on the in-memory kernel (`7c0c3fc`) while doing this. Neither is fixed here.
+
+- **A first replay can take 15 s.** A fresh reader at rank 7 of 7, holding no root, with one
+  root standing, read 0 of 4 ids at 2.5 s in 2 runs of 13 and all 4 at 15.0 s in the run that
+  was timed. Both tests now time the replay against a 30 s budget and print it.
+- **A reader that can serve takes the topic.** At rank 2 it held a root beside the winner
+  while replaying 4 of 4 (9 runs of 9 that drew rank 2). At rank 3, in the one run drawn, the root moved to
+  the reader and none of the six held a root after it left. The default reader is therefore
+  rank 7 with the kernel's own `neverRoot`. Whether a testnet reader can be built that way
+  is NOT established.
+
+Still not built: the glue from these drivers to the six real relay files; the testnet
+publisher, reader and root-census drivers; a watchdog that releases a link cut on a running
+relay. `hard: true` bounds a driver that hangs. It does not bound a controller process that
+is itself stopped, which stays the watchdog's job.

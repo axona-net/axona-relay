@@ -81,5 +81,15 @@ const mk = (w) => makeStopCheck({ manifest: [{ slot: 'b1-1', pid: 11, startedAt:
     && empty === 'bridge testnet-b1 health gave no result' && partial === 'bridge testnet-b2 health gave no result' && none === 'bridge health returned no list' && /requireHealth/.test(noNames || '') && /manifest/.test(noManifest || ''),
     JSON.stringify({ mixed: [mixed.complete, mixed.problems], empty, partial, none, noNames, noManifest }));
 }
+{ // 11 revision 3 (Aster c21060d0, 51e2b276): the gateway inside a run; a manifest that names processes
+  const w = world(); let pings = 0, lose = false;
+  const args = { manifest: [{ slot: 'b1-1', pid: 11, startedAt: 'Thu Dec 24 12:00:00 2026' }, { slot: 'b1-2', pid: 12, startedAt: 'Thu Dec 24 12:00:01 2026' }], startOf: (pid) => w.start[pid] ?? null, health: () => w.health, requireHealth: ['testnet-b1', 'testnet-b2'], load: () => w.load, now: () => w.t, sheetStartedAt: 0 };
+  const c = makeStopCheck({ ...args, ping: async () => { pings++; return { sent: 10, received: lose ? 9 : 10 }; }, pingEveryMs: 30_000 });
+  const a = await c(); w.t = 10_000; const b = await c(); const afterTwo = pings; w.t = 30_000; lose = true; const d3 = await c();
+  const bad = (manifest) => { try { makeStopCheck({ ...args, manifest }); return null; } catch (e) { return e.message; } };
+  const noStart = bad([{ slot: 'b1-1', pid: 11 }]), shared = bad([{ slot: 'b1-1', pid: 11, startedAt: 'x' }, { slot: 'b1-2', pid: 11, startedAt: 'x' }]);
+  check('11 THE GATEWAY IS ASKED INSIDE A RUN, AND A MANIFEST NAMES PROCESSES (revision 3): with a ping wired, the stop check asks this Mac\'s gateway on its first call and then at most every 30 s (two calls 10 s apart make ONE ping), and one lost ping of ten is a stop that says so. A manifest row with no start time, and two rows naming one process, are refused at construction',
+    a === null && b === null && afterTwo === 1 && pings === 2 && d3 === 'this Mac lost 1 of 10 pings to its own gateway' && /no start time/.test(noStart || '') && /one process/.test(shared || ''), JSON.stringify({ a, b, afterTwo, pings, d3, noStart, shared }));
+}
 console.log(`\ntest-testnet-drivers: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

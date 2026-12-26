@@ -187,14 +187,23 @@ const pub = (p, S, body) => p.peer.pub(S.desc, body, { signWith: author });
     const sameSet = endIds.size === unionIds.size && [...unionIds].every((x) => endIds.has(x));
     // a FRESH reader: a seventh peer that did not exist until now, joined to the far group, reading from the start
     const fresh = await makePeer(7 + Math.floor(Math.random() * 1000));
+    // The reader's id is random, so its RANK among the six by distance to the topic is recorded (1 closest, 7 farthest), and all
+    // seven are counted for a root while it reads (Aster c21060d0, 709b3341). This case asserts nothing about either: it reports.
+    const rank = 1 + raw.filter((p) => (p.big ^ S.T) < (fresh.big ^ S.T)).length; let rMin = Infinity, rMax = 0, readerRoot = false;
     await link(fresh, S.A[1]); await link(fresh, S.A[2]);
-    const got = new Map(); await fresh.peer.sub(S.desc, (env) => { got.set(env.msgId, (got.get(env.msgId) || 0) + 1); }, { since: 'all' }); await wait(2500);
+    // THE REPLAY IS TIMED, NOT SAMPLED ONCE. A fixed look at 2.5 s read 0 of 4 in about one run in ten (Aster c21060d0; seen here
+    // 2 runs in 13), with a rank-7 reader holding no root and one root standing: the ids came 15 s after the subscribe. So the
+    // reader waits up to 30 s for the union, the time is reported, and all seven are counted for a root for at least 2.5 s.
+    const tSub = Date.now(); let replayMs = null;
+    const got = new Map(); await fresh.peer.sub(S.desc, (env) => { got.set(env.msgId, (got.get(env.msgId) || 0) + 1); }, { since: 'all' });
+    for (;;) { const el = Date.now() - tSub; const n = [...raw, fresh].filter((p) => S.role(p)?.isRoot).length; rMin = Math.min(rMin, n); rMax = Math.max(rMax, n); if (S.role(fresh)?.isRoot) readerRoot = true; if (replayMs === null && got.size >= unionIds.size) replayMs = el; if ((replayMs !== null && el >= 2500) || el >= 30_000) break; await wait(50); }
+    if (replayMs === null || replayMs > 2500) console.log(`     SLOW REPLAY: ${replayMs === null ? 'NOT complete in 30 s' : 'all ' + unionIds.size + ' ids ' + replayMs + ' ms after the subscribe'}; the reader's last pub/sub log events: ${JSON.stringify(fresh.logs.slice(-8).map((l) => l.ev))}`);
     const replay = { n: got.size, once: [...got.values()].every((c) => c === 1), all: [...unionIds].every((x) => got.has(x)) };
     const untouched = formed.a === S.role(aRoot)?.formedAt || S.role(aRoot)?.isRoot !== true;   // this test never wrote formedAt or lastVerify, and never called _verifyRoots in this scene
-    check('5 ONE ASSISTED RECONNECTION, THEN THE KERNEL ALONE (in-memory transport, six peers). This test restores the one link and does nothing else: it does not set formedAt, does not set lastVerify, and does not call the root check. The kernel\'s own periodic check then finds the closer root, the hand-over runs, and ONE root remains holding exactly the union of the two id sets read under the cut. A peer that did not exist until then, reading from the start, receives every one of those ids once. The times below are an in-process sim\'s and say nothing about a fleet finding itself again',
-      oneRootMs !== null && one.length === 1 && one[0] === S.B[0] && sameSet && unionIds.size === 4 && replay.all && replay.once && replay.n === 4 && untouched,
+    check('5 ONE ASSISTED RECONNECTION, THEN THE KERNEL ALONE (in-memory transport, six peers). This test restores the one link and does nothing else: it does not set formedAt, does not set lastVerify, and does not call the root check. The kernel\'s own periodic check then finds the closer root, the hand-over runs, and ONE root remains holding exactly the union of the two id sets read under the cut. A peer that did not exist until then, reading from the start, receives every one of those ids once inside 30 s; how long it took is printed, and it is NOT always prompt. The times below are an in-process sim\'s and say nothing about a fleet finding itself again',
+      oneRootMs !== null && one.length === 1 && one[0] === S.B[0] && sameSet && unionIds.size === 4 && replay.all && replay.once && replay.n === 4 && replayMs !== null && untouched,
       JSON.stringify({ linkMs, oneRootMs, roots: one.length, closest: one[0] === S.B[0], ids: [idsA.size, idsB.size, endIds.size], sameSet, replay }));
-    console.log(`     observed: assisted link restoration ${linkMs} ms (recorded apart); then ${oneRootMs} ms to one root with nothing forced; id union ${endIds.size} of ${unionIds.size}; fresh replay ${replay.n} ids, each once: ${replay.once}`);
+    console.log(`     observed: assisted link restoration ${linkMs} ms (recorded apart); then ${oneRootMs} ms to one root with nothing forced; id union ${endIds.size} of ${unionIds.size}; fresh replay ${replay.n} ids, each once: ${replay.once}, complete ${replayMs} ms after the subscribe; READER rank ${rank} of 7, held a root: ${readerRoot}; roots across all seven while it read: ${rMin} to ${rMax}`);
     try { await fresh.peer.stop(); } catch { /* */ }
   }
 }
