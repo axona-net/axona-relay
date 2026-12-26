@@ -52,7 +52,7 @@ const isId = (x) => typeof x === 'string' && x.length > 0;
 const p10 = (x) => String(x).slice(0, 10);
 
 /** What must be true before run 0. Returns { ok, problems, runId }: any problem refuses the sheet. */
-export function preflight({ relays = [], statusOf, linkStatusOf, record, manifest, watchdog, alive = () => false, startOf = () => null, health = [], requireHealth = [], expectBuild = null, expectRelays = 6, now = () => Date.now(), maxStatusAgeMs = 60_000 } = {}) {
+export function preflight({ relays = [], statusOf, linkStatusOf, nodeIdOf, record, manifest, watchdog, alive = () => false, startOf = () => null, health = [], requireHealth = [], expectBuild = null, expectRelays = 6, now = () => Date.now(), maxStatusAgeMs = 60_000 } = {}) {
   const problems = [];
   const names = relays.map((r) => (typeof r === 'string' ? r : r?.name));
   if (names.length !== expectRelays) problems.push(`${names.length} relays named, ${expectRelays} required`);
@@ -111,6 +111,14 @@ export function preflight({ relays = [], statusOf, linkStatusOf, record, manifes
       if (!Number.isFinite(l.ackAt)) problems.push(`${n}: link-cut acknowledgement carries no time`);
       else if (now() - l.ackAt > maxStatusAgeMs || l.ackAt > now()) problems.push(`${n}: link-cut acknowledgement is stale (${Math.round((now() - l.ackAt) / 1000)} s old)`);
     }
+  }
+  // The two-way test matches fault rows by the first 10 hex of a node id (Orion e9310bbe): six ids, six different prefixes.
+  const prefixes = new Map();
+  for (const n of new Set(names)) {
+    const id = typeof nodeIdOf === 'function' ? nodeIdOf(n) : null;
+    if (!isId(id) || !/^[0-9a-f]{10,}$/.test(id)) { problems.push(`${n}: no node id`); continue; }
+    const p = p10(id);
+    if (prefixes.has(p)) problems.push(`${n}: its node id shares its first 10 hex with ${prefixes.get(p)}`); else prefixes.set(p, n);
   }
   if (requireHealth.length === 0) problems.push('no health check is required by name');
   for (const h of requireHealth) { const got = health.find((x) => x.name === h); if (!got) problems.push(`health ${h}: no result`); else if (got.code !== 200) problems.push(`health ${h}: ${got.code}, not 200`); }

@@ -23,7 +23,7 @@ const pidOf = (n) => 100 + R.indexOf(n);
 const manifest = { runId: RID, slots: Object.fromEntries(R.map((n) => [n, { pid: pidOf(n), start: 'S' + pidOf(n) }])) };
 const st = (n) => ({ installed: true, observationLog: true, pid: pidOf(n), startedAt: 'S' + pidOf(n), build: 'abc', slot: n, runId: RID });
 const ln = (n) => ({ installed: true, meshes: 1, controlAck: true, pid: pidOf(n), startedAt: 'S' + pidOf(n), build: 'abc', slot: n, runId: RID, ackAt: NOW - 5_000 });
-const base = { relays: R, record, manifest, watchdog: { runId: RID, pid: 7 }, alive: (p) => p === 7, startOf: (p) => (p >= 100 ? 'S' + p : null), statusOf: st, linkStatusOf: ln, health: [{ name: 'b1', code: 200 }, { name: 'b2', code: 200 }], requireHealth: ['b1', 'b2'], expectBuild: 'abc', now: () => NOW };
+const base = { relays: R, record, manifest, nodeIdOf: (n) => '89' + String(R.indexOf(n)).repeat(8) + 'ffff', watchdog: { runId: RID, pid: 7 }, alive: (p) => p === 7, startOf: (p) => (p >= 100 ? 'S' + p : null), statusOf: st, linkStatusOf: ln, health: [{ name: 'b1', code: 200 }, { name: 'b2', code: 200 }], requireHealth: ['b1', 'b2'], expectBuild: 'abc', now: () => NOW };
 const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.ok === false && p.problems.some((x) => x.includes(word)); };
 {
   const good = preflight(base);
@@ -41,6 +41,8 @@ const refuses = (o, word) => { const p = preflight({ ...base, ...o }); return p.
   check('P4 THE MANIFEST IS THE MAPPING: no manifest, a manifest of another run, a slot the manifest does not hold, a slot whose pid now has another start, and no build named are each refused',
     refuses({ manifest: undefined }, 'no manifest') && refuses({ manifest: { ...manifest, runId: 'q'.repeat(24) } }, 'manifest belongs to another run') && refuses({ manifest: { runId: RID, slots: { ...manifest.slots, 'b2-3': undefined } } }, 'no process recorded')
     && refuses({ startOf: (p) => (p === 103 ? 'other' : p >= 100 ? 'S' + p : null) }, 'another process') && refuses({ expectBuild: null }, 'no build is named'), '');
+  check('P4b SIX NODE IDS, SIX DIFFERENT 10-HEX PREFIXES (Orion e9310bbe): the two-way test matches frames by the first 10 hex of a node id, so preflight refuses two relays whose ids share that prefix, a relay with no node id, and a run given no node id source at all',
+    refuses({ nodeIdOf: (n) => (n === 'b2-3' ? '8900000000aaaa' : '89' + String(R.indexOf(n)).repeat(8) + 'ffff') }, 'shares its first 10 hex with b1-1') && refuses({ nodeIdOf: (n) => (n === 'b1-2' ? null : '89' + String(R.indexOf(n)).repeat(8) + 'ffff') }, 'b1-2: no node id') && refuses({ nodeIdOf: undefined }, 'no node id'), JSON.stringify(preflight({ ...base, nodeIdOf: undefined }).problems.slice(0, 2)));
 }
 
 // ── THE STATUS FILES CAN CARRY WHAT PREFLIGHT ASKS (the two preloads, run as a relay would run them, in an empty directory) ──
