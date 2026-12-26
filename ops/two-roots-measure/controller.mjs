@@ -85,6 +85,7 @@
 //       the run's stated limit.
 import { createHash } from 'node:crypto';
 import { scoreRounds, summarize, faultSummary, judge } from './score.mjs';
+import { HANDOVER_TYPES } from './fault-switch.mjs';
 
 // R13: run 0 of the run sheet, and the sheet's own limits. Real mode runs THIS and refuses anything else.
 const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') freeze(v); return Object.freeze(o); };
@@ -207,7 +208,7 @@ export function gateOf(rep) {
     'time from that edge to a stable single root was measured': Number.isFinite(rep.edgeToRootMs),
     'two distinct roots stood under the cut, one on each side': rep.rootsUnderCut === 2 && rep.oneRootPerSide === true && rep.rootIdsDistinct === true,
     'both roots under the cut and the root that remained are relays of the roster, on their own sides': rep.rosterOk === true,
-    'hand-over frames were sent in both directions between the two roots on one round that was offered and completed between the release and the control removal': rep.twoWayFrames === true,
+    'hand-over frames in both directions between the two roots were handed to the route and reported taken, on one round that was offered and completed between the release and the control removal': rep.twoWayFrames === true,
     'a round completed while the control was on': rep.completedUnderFault >= 1,
     'no frame was discarded when the control was removed': rep.discardedAtRemoval === 0,
     'the single root stayed through the settle and the clean interval': rep.stable === true,
@@ -353,17 +354,21 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // relay of the roster (when there is one), of this topic. A row that is not, is not read: it cannot stretch a round, and it
     // cannot make one.
     const names = Array.isArray(roster) ? new Set(roster.map((r) => r.name)) : null;
-    const mineRow = (r, relay) => (runId === null || r.runId === runId) && (names === null || relay === undefined || names.has(relay));
+    // R20 (revision 7): with a roster, a row of EITHER stream must name the relay whose file it came from, and that relay must be one of the six.
+    const mineRow = (r, relay) => (runId === null || r.runId === runId) && (names === null || (typeof relay === 'string' && names.has(relay)));
     // ROUND IDENTITY. Both logs write the first 8 hex of a round id that is 32 hex long, so a short id proves nothing by itself.
     // The evidence carries the FULL ids of this run's rounds, captured before they were cut (ev.fullRounds). Each must be 32 hex
     // (a dated id carries a suffix after a dash). Its own first 8 hex is derived HERE, not taken from anyone's map. A short id
     // resolves when exactly one full id of the run begins with it. Anything else is unresolved, and unresolved is unproven.
-    const FULL = /^[0-9a-f]{32}(-[0-9a-z]{1,11})?$/, fulls = [...new Set((Array.isArray(ev?.fullRounds) ? ev.fullRounds : []).filter((c) => typeof c === 'string' && FULL.test(c)))];
+    // The list must be CLEAN to be used: one entry that is not a well-formed full id and none of it is trusted.
+    const FULL = /^[0-9a-f]{32}(-[0-9a-z]{1,11})?$/, given = Array.isArray(ev?.fullRounds) ? ev.fullRounds : [], fullRoundsClean = given.length > 0 && given.every((c) => typeof c === 'string' && FULL.test(c)), fulls = fullRoundsClean ? [...new Set(given)] : [];
     const fullOf = (c) => { if (typeof c !== 'string' || !/^[0-9a-f]{8,}/.test(c)) return null; if (fulls.includes(c)) return c; if (!/^[0-9a-f]{8}$/.test(c)) return null; const m = fulls.filter((f) => f.startsWith(c)); return m.length === 1 ? m[0] : null; };
     const rawRows = ev?.rows ?? [];
     // a kernel row keeps its place in the score whatever its round id; its id is replaced by the full one when that is known
     const rows = rawRows.filter((r) => mineRow(r, r.relay)).map((r) => (isId(r.ctx?.corr) && fullOf(r.ctx.corr) ? { ...r, ctx: { ...r.ctx, corr: fullOf(r.ctx.corr) } } : r));
-    const fault = (ev?.faultRows ?? []).filter((r) => r.topic === topic.prefix && mineRow(r, undefined));
+    const faultAll = (ev?.faultRows ?? []).filter((r) => r.topic === topic.prefix && mineRow(r, r.relay));
+    // decisions and outcomes apart: an OUTCOME row is what the route answered for one emission of one relay (revision 7)
+    const fault = faultAll.filter((r) => r.action !== 'outcome'), outcomes = faultAll.filter((r) => r.action === 'outcome');
     const rounds = scoreRounds(rows).filter((r) => r.topic === topic.prefix);
     rep.rounds = rounds; rep.summary = summarize(rounds); rep.fault = faultSummary(fault);
     rep.rowsRead = { observations: rows.length, notOfThisRun: rawRows.length - rows.length, fullRounds: fulls.length };
@@ -383,11 +388,21 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const spans = new Map(doneUnder.map((r) => r.corr).filter((c) => fulls.includes(c)).map((c) => [c, span(c)]).filter(([, sp]) => sp !== null));
     // A 250 ms slack needs millisecond rows: every relay's kernel rows must have come from its observation log, and the evidence must say so.
     const msSources = !!ev?.sources && typeof ev.sources === 'object' && (names === null ? Object.values(ev.sources) : [...names].map((n) => ev.sources[n])).every((x) => x === 'obs') && Object.keys(ev.sources).length > 0;
-    const sent = fault.filter((r) => r.corr && r.sync !== true && (r.action === 'pass' || r.action === 'release'));
-    const left = sent.filter((r) => inWin(r.at)).map((r) => { const c = fullOf(r.corr), sp = c ? spans.get(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
-    const both = msSources ? [...spans.keys()].find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra)) : undefined;
+    // WHAT IS MEASURED: a hand-over frame that the switch handed to the route AND that the route reported taken. A pass or a
+    // release alone is a decision. It counts when an outcome row of the SAME relay and emission says consumed. Arrival at the
+    // far node is not claimed here; the round completing is the evidence for that.
+    const key = (r) => `${r.relay}#${r.eid}`, taken = new Set(outcomes.filter((r) => r.result === 'consumed' && Number.isInteger(r.eid)).map(key));
+    // THE QUEUE, by emission and not by count: every delay has exactly one end (a release or a discard) and every end has its delay.
+    const by = new Map(); for (const r of fault) { if (!['delay', 'release', 'discard'].includes(r.action)) continue; const k = Number.isInteger(r.eid) ? key(r) : `?${by.size}`; const e = by.get(k) ?? { delay: 0, end: 0 }; if (r.action === 'delay') e.delay++; else e.end++; by.set(k, e); }
+    const queueProblems = [...by.values()].filter((e) => e.delay !== 1 || e.end !== 1).length;
+    const sent = fault.filter((r) => r.corr && r.sync !== true && (r.action === 'pass' || r.action === 'release') && HANDOVER_TYPES.includes(r.type) && Number.isInteger(r.eid) && taken.has(key(r)));
+    // a SENT frame is evidence only from its sender's own file: the row's relay must be the roster member the row's `from` resolves to
+    let wrongSource = 0;
+    const fromOwnFile = (r) => { if (!Array.isArray(roster)) return true; const id = unshort(r.from), own = id !== null && roster.find((m) => m.id === id)?.name === r.relay; if (!own) wrongSource++; return own; };
+    const left = sent.filter((r) => inWin(r.at) && fromOwnFile(r)).map((r) => { const c = fullOf(r.corr), sp = c ? spans.get(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
+    const both = msSources && queueProblems === 0 ? [...spans.keys()].find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra)) : undefined;
     rep.twoWayFrames = both !== undefined; rep.twoWayRound = both ?? null;
-    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
+    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, wrongSource, taken: sent.length, queueProblems, fullRoundsClean, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
     rep.replicaFrames = fault.filter((r) => r.replicate === true).length; rep.syncFrames = fault.filter((r) => r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
     rep.reconcile = await ask('the reconciliation', () => d.reconcile(run, expected, tok), true);   // a reader node joins: a write

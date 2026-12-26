@@ -65,7 +65,9 @@ export function world(o = {}) {
         fullRounds: w.noCorrMap ? undefined : (w.corrAmbiguous ? [CA, CB] : [F, F2]), sources: Object.fromEntries(ROSTER.map((r) => [r.name, 'obs'])),
         rows: !w.rows ? [] : obs(C, 0),
         // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
-        faultRows: w.rows ? [{ runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }] : [] }; },
+        // a decision row per frame and, 5 ms later, the route's answer for that emission of that relay
+        faultRows: w.rows ? [{ relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, topic: TOPIC }, { relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 65, action: 'outcome', result: 'consumed', type: 'pubsub:replayup', topic: TOPIC },
+          { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, topic: TOPIC }, { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 125, action: 'outcome', result: 'consumed', type: 'pubsub:replayack', topic: TOPIC }] : [] }; },
     reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1, ...GOOD_READER }; },
     betweenRuns: async () => { w.log.push('betweenRuns'); return w.betweenProblem ?? null; },
   };

@@ -560,3 +560,34 @@ Where the full id is captured on a real relay is NOT built: both logs write 8 he
 
 Mutants: 12 of the new rules, one survivor on the first pass (no control check in the edge
 wait: the next wait caught the loss two seconds late), given a case.
+
+## Controller revision 7 and the frame half of piece (a) (Aster 9baa716f, f05419f2; Orion 91f694db), 2026-12-26
+
+Revision 6 was returned on what a frame row proves. Each check of `test-controller-r7.mjs`
+(5) was red before the code changed.
+
+| Case | Revision 6 did | Revision 7 does |
+|---|---|---|
+| A row with no relay, or from "unknown" | Read it | With a roster, a row of either stream must name one of the six |
+| A frame row from another relay's file | Counted | A handed-over frame counts only from its SENDER's own file |
+| A pass or a release | Counted as sent. The switch logs it BEFORE the send | Counts only with an OUTCOME row of the same relay and emission that says `consumed` |
+| A row of a type that is not a hand-over | Counted | Hand-over types only |
+| A delay with no end; a release with no delay | Cleared, though the counts did not account | One end per delayed emission, by emission id. Any other shape shuts the item |
+| A malformed entry beside the full round ids | Filtered away quietly | The list is not used at all |
+
+Gate item 8 now says what is measured: handed to the route and reported taken. It does not
+say arrived. The round completing is the evidence for that.
+
+`fault-switch.mjs`: every decision carries an emission id (`eid`), the run and the slot,
+through the queue onto its release or discard; an `outcome` row is written when the send
+settles (`consumed`, `not-consumed`, `transport-error`, `no-verdict`, `rejected`,
+`threw`); `corrFull` is the round id before it is cut to 8 hex (placed here on Orion's
+word; the kernel is untouched); the switch reports what it read at every control change.
+`rows()` returns decisions; `allRows()` and the log file carry outcomes too.
+
+`run-files.mjs`: `setControl` and `clearControl`, acknowledged by six. The removal is a
+DISABLED write, so a relay can report reading that exact text. `readFullRounds` collects
+the full round ids of a topic from the six fault logs.
+
+Mutants: 8 of the revision 7 rules, all caught on the first pass.
+- `test-controller-r7.mjs` 5, `test-run-files.mjs` 8. All suites: 19, 167 checks.

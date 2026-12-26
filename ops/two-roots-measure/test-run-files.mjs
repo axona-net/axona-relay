@@ -4,7 +4,8 @@
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { layout, relayEnv, writeManifest, readJson, makeDrivers, sha } from './run-files.mjs';
+import { layout, relayEnv, writeManifest, readJson, makeDrivers, readFullRounds, sha } from './run-files.mjs';
+import { createFaultSwitch } from './fault-switch.mjs';
 import { createLinkCutControl } from './link-cut-control.mjs';
 import { preflight } from './controller.mjs';
 
@@ -15,10 +16,12 @@ const dir = mkdtempSync(join(tmpdir(), 'run-files-')), RID = 'r'.repeat(24), SLO
 const roster = SLOTS.map((name, i) => ({ name, id: (name.startsWith('b1') ? 'a' : 'b') + String(i + 1) + 'c'.repeat(64), side: name.startsWith('b1') ? 'A' : 'B' }));
 const L = layout(dir, SLOTS); let clock = 1_800_000_000_000, mt = 1_800_000_000;
 // file writes get a fresh mtime each time: the readers detect a change by it
-const io = { read: (p) => readFileSync(p, 'utf8'), write: (p, t) => { writeFileSync(p, t); mt += 2; utimesSync(p, mt, mt); }, exists: existsSync, now: () => clock, sleep: async (ms) => { clock += ms; for (const r of readers) if (!r.deaf) r.ctl.refresh(); } };
+const io = { read: (p) => readFileSync(p, 'utf8'), write: (p, t) => { writeFileSync(p, t); mt += 2; utimesSync(p, mt, mt); }, exists: existsSync, now: () => clock, sleep: async (ms) => { clock += ms; for (const r of readers) if (!r.deaf) { r.ctl.refresh(); r.sw.refresh(); } } };
 // SIX READERS. Each is the relay side: it reads ITS side's control file and rewrites its status file at every read.
 const readers = SLOTS.map((slot) => { const side = roster.find((r) => r.name === slot).side, env = relayEnv(L, slot, { runId: RID, build: 'abc', side });
-  const r = { slot, side, env, deaf: false }; r.ctl = createLinkCutControl({ controlPath: env.TWO_ROOTS_LINK_CONTROL, logPath: null, now: () => clock, onControl: (a) => writeFileSync(env.TWO_ROOTS_LINK_STATUS, JSON.stringify({ installed: true, slot, runId: RID, build: 'abc', pid: 100 + SLOTS.indexOf(slot), startedAt: 'S' + (100 + SLOTS.indexOf(slot)), controlAck: true, ...a })) }); return r; });
+  const r = { slot, side, env, deaf: false }; r.ctl = createLinkCutControl({ controlPath: env.TWO_ROOTS_LINK_CONTROL, logPath: null, now: () => clock, onControl: (a) => writeFileSync(env.TWO_ROOTS_LINK_STATUS, JSON.stringify({ installed: true, slot, runId: RID, build: 'abc', pid: 100 + SLOTS.indexOf(slot), startedAt: 'S' + (100 + SLOTS.indexOf(slot)), controlAck: true, ...a })) });
+  // and the relay's frame switch, reading the ONE frame control and rewriting its own status file at every change
+  r.sw = createFaultSwitch({ controlPath: env.TWO_ROOTS_FAULT_CONTROL, logPath: env.TWO_ROOTS_FAULT_LOG, now: () => clock, onControl: (a) => writeFileSync(env.TWO_ROOTS_FAULT_STATUS, JSON.stringify({ installed: true, slot, runId: RID, build: 'abc', controlAck: true, ...a })) }); return r; });
 console.log('test-run-files: the run\'s files and the link drivers over them (a temp directory, six real control readers)');
 
 { // 1 manifest
@@ -61,6 +64,25 @@ const d = makeDrivers(L, io, { runId: RID, roster, ackMs: 3000, pollMs: 250 });
   const before = [io.read(L.linkControl('A')), io.read(L.linkControl('B'))]; const dead = await d.linkCut({}, { live: () => false });
   check('6 A CUT ASKED AFTER THE CLEAN-UP BEGAN WRITES NOTHING: with a token that is no longer live the driver answers not acknowledged and both files are byte for byte what they were', dead.acknowledged === false && io.read(L.linkControl('A')) === before[0] && io.read(L.linkControl('B')) === before[1], J(dead));
 }
-for (const r of readers) r.ctl.stop(); rmSync(dir, { recursive: true, force: true });
+{ // 7 the frame control: written, acknowledged by six, checked, removed by a disabled write
+  const set = await d.setControl({ dropPct: 0, delayMs: 0, topics: ['aaaaaaaaaaaa'], syncTrace: true }, { live: () => true });
+  const on = readers.every((r) => r.sw.status().control?.read === 'valid' && r.sw.status().control.enabled === true && r.sw.state.ctl !== null), okCheck = await d.controlCheck();
+  const text = io.read(L.faultControl); io.write(L.faultControl, JSON.stringify({ enabled: true, dropPct: 100, peers: roster.map((r) => r.id) })); const changed = await d.controlCheck(); io.write(L.faultControl, text); for (const r of readers) r.sw.refresh();
+  let dead = null; try { await d.setControl({ dropPct: 15 }, { live: () => false }); } catch (e) { dead = String(e.message); }
+  readers[1].deaf = true; let five = null; try { await d.setControl({ dropPct: 0, delayMs: 0, topics: ['aaaaaaaaaaaa'] }, { live: () => true }); } catch (e) { five = String(e.message); } readers[1].deaf = false;
+  const clr = await d.clearControl(); const off = readers.every((r) => r.sw.status().control?.read === 'valid' && r.sw.status().control.enabled === false && r.sw.state.ctl === null);
+  check('7 THE FRAME CONTROL IS ACKNOWLEDGED BY SIX, BOTH WAYS: the enabled control is written once and all six switches report reading that text and are shaping. Rewritten by something else it is "changed" to the hold check. A write asked after the clean-up began throws and writes nothing. With one switch not reading, the write throws naming that relay. The removal is a DISABLED write that all six report reading, and none is shaping after it',
+    set.acknowledged === true && on && okCheck.ok === true && changed.ok === false && changed.problem.includes('frame control was changed') && dead !== null && dead.includes('clean-up had begun') && five !== null && five.includes('b1-2') && clr.acknowledged === true && off, J([set, on, okCheck, changed, dead, five, clr, off]));
+}
+{ // 8 the full round ids, from the frame switch's own log rows
+  const F = 'c1c1c1c1' + 'af'.repeat(12), F2 = 'd2d2d2d2' + 'be'.repeat(12);
+  writeFileSync(L.faultLog('b1-1'), [{ at: 1, action: 'pass', corr: 'c1c1c1c1', corrFull: F, topic: 'aaaaaaaaaaaa' }, { at: 2, action: 'pass', corr: 'c1c1c1c1', corrFull: F, topic: 'aaaaaaaaaaaa' }, { at: 3, action: 'pass', corr: 'eeeeeeee', corrFull: 'e'.repeat(32), topic: 'bbbbbbbbbbbb' }].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(L.faultLog('b2-1'), JSON.stringify({ at: 4, action: 'pass', corr: 'd2d2d2d2', corrFull: F2, topic: 'aaaaaaaaaaaa' }) + '\nnot json\n');
+  for (const s2 of ['b1-2', 'b1-3', 'b2-2']) writeFileSync(L.faultLog(s2), '');
+  const got = readFullRounds(L, io, { topicPrefix: 'aaaaaaaaaaaa' });
+  check('8 THE FULL ROUND IDS COME FROM THE FRAME SWITCH\'S OWN ROWS: the two 32-hex ids of this topic are returned once each, a round of another topic is left out, a line that does not parse is a named problem, and so is a relay whose fault log is not there',
+    J([...got.fullRounds].sort()) === J([F, F2].sort()) && got.problems.some((p) => p.includes('b2-1') && p.includes('does not parse')) && got.problems.some((p) => p.includes('b2-3') && p.includes('not readable')), J(got));
+}
+for (const r of readers) { r.ctl.stop(); r.sw.stop(); } rmSync(dir, { recursive: true, force: true });
 console.log(`\ntest-run-files: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

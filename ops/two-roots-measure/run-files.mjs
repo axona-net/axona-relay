@@ -68,7 +68,7 @@ async function linkAcked(L, io, { written, runId, sideOf, timeoutMs, pollMs = 25
  * A cut writes, for each side, the node ids of the OTHER side.
  */
 export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250 }) {
-  const state = { written: null };                                    // per side: { digest, at, enabled, cutNodes }
+  const state = { written: null, fault: null };                       // link: per side { digest, at, enabled, cutNodes }; fault: { digest, at, enabled }
   const sideOf = (slot) => roster.find((r) => r.name === slot)?.side ?? null;
   const other = (side) => roster.filter((r) => r.side !== side).map((r) => r.id);
   // BOTH files are written or neither: the token is asked once, immediately before the first write.
@@ -84,8 +84,44 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
       if (!state.written) return { ok: false, problem: 'no link control was written by this run' };
       for (const side of SIDES) { let text = null; try { text = io.read(L.linkControl(side)); } catch { return { ok: false, problem: `the link control of side ${side} is missing` }; } if (sha(text) !== state.written[side].digest) return { ok: false, problem: `the link control of side ${side} was changed by something else` }; }
       for (const s of L.slots) { const c = readJson(io, L.linkStatus(s))?.control, w = state.written[sideOf(s)]; if (!c || c.read !== 'valid' || c.digest !== w.digest) return { ok: false, problem: `${s} reads its link control as ${c?.read ?? 'nothing'}${c && c.read === 'valid' ? ' (another file)' : ''}` }; }
+      // the frame control too, once this run has written one
+      if (state.fault) { let text = null; try { text = io.read(L.faultControl); } catch { return { ok: false, problem: 'the frame control is missing' }; } if (sha(text) !== state.fault.digest) return { ok: false, problem: 'the frame control was changed by something else' };
+        for (const s of L.slots) { const c = readJson(io, L.faultStatus(s))?.control; if (!c || c.read !== 'valid' || c.digest !== state.fault.digest) return { ok: false, problem: `${s} reads its frame control as ${c?.read ?? 'nothing'}${c && c.read === 'valid' ? ' (another file)' : ''}` }; } }
       return { ok: true };
     },
+    // ── the frame control: ONE file, read by all six ──
+    /** Write the enabled frame control. Throws unless six of six report reading THIS text. `cfg` is the controller's (fault, topics, syncTrace). */
+    async setControl(cfg, tok) {
+      if (tok && !tok.live()) throw new Error('the clean-up had begun: the frame control was not written');
+      const text = JSON.stringify({ ...cfg, enabled: true, runId, peers: roster.map((r) => r.id) }), at = io.now(); io.write(L.faultControl, text); state.fault = { digest: sha(text), at, enabled: true };
+      const a = await faultAcked(L, io, { w: state.fault, runId, timeoutMs: ackMs, pollMs }); if (!a.acknowledged) throw new Error('frame control not acknowledged: ' + a.problem);
+      return a;
+    },
+    /** Remove the frame control by WRITING it disabled: a relay can then report a read of this exact text, which it cannot do for a file that is gone. */
+    async clearControl() { const text = JSON.stringify({ enabled: false, runId, clearedAt: io.now() }), at = io.now(); io.write(L.faultControl, text); state.fault = { digest: sha(text), at, enabled: false }; return faultAcked(L, io, { w: state.fault, runId, timeoutMs: ackMs, pollMs }); },
     _state: state,
   };
+}
+
+/** Poll the six fault-status files until each says it read the frame control as written (digest, valid, enabled, run id) at or after the write. */
+async function faultAcked(L, io, { w, runId, timeoutMs, pollMs = 250 }) {
+  const t0 = io.now(); let lacking = [];
+  for (;;) {
+    lacking = [];
+    for (const s of L.slots) { const st = readJson(io, L.faultStatus(s)), c = st?.control; if (!c || c.read !== 'valid' || c.digest !== w.digest || c.path !== L.faultControl || c.enabled !== w.enabled || c.runId !== runId || !(st.ackAt >= w.at) || st.slot !== s) lacking.push(s); }
+    if (!lacking.length) return { acknowledged: true };
+    if (io.now() - t0 >= timeoutMs) return { acknowledged: false, problem: `${lacking.join(', ')} did not report reading this frame control` };
+    await io.sleep(pollMs);
+  }
+}
+
+/**
+ * The FULL round ids of the run, read from the six fault logs (`corrFull`, written by the frame switch before it cuts an id
+ * to 8 hex). Only rows of the run's topic. Returns { fullRounds, problems }: a log that cannot be read is a named problem.
+ */
+export function readFullRounds(L, io, { topicPrefix }) {
+  const out = new Set(), problems = [];
+  for (const s of L.slots) { let text; try { text = io.read(L.faultLog(s)); } catch { problems.push(`${s}: fault log not readable`); continue; }
+    for (const line of text.split('\n')) { if (!line.trim()) continue; let r; try { r = JSON.parse(line); } catch { problems.push(`${s}: a fault-log line does not parse`); continue; } if (typeof r.corrFull === 'string' && r.corrFull && String(r.topic || '').startsWith(String(topicPrefix).slice(0, 12))) out.add(r.corrFull); } }
+  return { fullRounds: [...out], problems };
 }

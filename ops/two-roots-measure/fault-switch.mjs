@@ -42,11 +42,21 @@
 // Removing the file, or enabled:false, DISABLES it: queued delayed frames are
 // discarded (and counted), and every later frame passes untouched.
 //
-// LOG (JSONL, TWO_ROOTS_FAULT_LOG): one row per eligible frame:
+// LOG (JSONL, TWO_ROOTS_FAULT_LOG): one DECISION row per eligible frame, and one OUTCOME row when its send settles
+// ({ at, action: "outcome", eid, relay, runId, result }). rows() returns the decisions; allRows() and the file carry both:
 //   { at, action: "pass"|"drop"|"delay"|"discard", why, type, to, corr, delayMs, n }
 // `to` is the first 10 hex of the target and `corr` the first 8 of the round id.
+// `corrFull` (hand-over frames only) is the WHOLE round id as the frame carried it, before it is cut: the one place a
+// run can learn which 32-hex round an 8-hex id stands for (Aster f14ff35a; placed here on Orion 91f694db, test-only,
+// the kernel untouched).
+//
+// WHAT WAS READ. "Nothing is shaped" is the fail-safe, and is not a statement that a control was read. At every change
+// of the control file the switch reports, through `onControl`, what it found:
+//   { ackAt, control: { read: 'missing' | 'invalid' | 'valid', enabled, mtime, runId, path, digest } }
+// 'valid' needs a JSON object with a boolean `enabled`. `digest` is the sha256 of the file's text.
 // =====================================================================
 import { readFileSync, statSync, appendFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 export const HANDOVER_TYPES = ['pubsub:mergeoffer', 'pubsub:pullup', 'pubsub:replayup', 'pubsub:replayack', 'pubsub:mergeclosed', 'pubsub:sub'];
 
@@ -54,8 +64,8 @@ const lc = (h) => String(h).toLowerCase();
 const hexOf = (big) => (typeof big === 'bigint' ? big.toString(16).padStart(66, '0') : lc(big));
 function mulberry32(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
-export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CONTROL || null, logPath = process.env.TWO_ROOTS_FAULT_LOG || null, now = () => Date.now(), pollMs = 250 } = {}) {
-  const st = { ctl: null, mtime: -1, rand: null, seed: null, n: 0, queues: new Map(), gen: 0, counts: { pass: 0, drop: 0, delay: 0, discard: 0, release: 0 }, rows: [], timer: null, installed: [] };
+export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CONTROL || null, logPath = process.env.TWO_ROOTS_FAULT_LOG || null, now = () => Date.now(), pollMs = 250, onControl = null, runId = process.env.TWO_ROOTS_RUN_ID || null, slot = process.env.TWO_ROOTS_SLOT || null } = {}) {
+  const st = { eid: 0, control: null, reported: false, ctl: null, mtime: -1, rand: null, seed: null, n: 0, queues: new Map(), gen: 0, counts: { pass: 0, drop: 0, delay: 0, discard: 0, release: 0, outcome: 0 }, rows: [], timer: null, installed: [] };
   const log = (row) => {
     st.counts[row.action]++; row.n = ++st.n; st.rows.push(row);
     if (st.rows.length > 5000) st.rows.shift();
@@ -64,20 +74,26 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   const disable = (why) => {
     if (st.ctl) st.gen++;                                    // every queued delayed frame belongs to a dead generation
     st.ctl = null; st.mtime = -1;
-    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, type: f.type, from: f.from, to: f.to, corr: f.corr, topic: f.topic, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
+    for (const q of st.queues.values()) for (const f of q.pending) if (!f.done) { f.done = true; log({ at: now(), action: 'discard', why, eid: f.eid, runId, relay: slot, type: f.type, from: f.from, to: f.to, corr: f.corr, topic: f.topic, delayMs: null }); f.resolve({ consumed: false, faultDiscarded: true }); }
     st.queues.clear();
   };
+  // what was read, said once per change of the file (and once at the first look)
+  const report = (c) => { st.control = { path: controlPath, enabled: null, mtime: -1, runId: null, digest: null, ...c }; st.ackAt = now(); st.reported = true; if (onControl) { try { onControl({ ackAt: st.ackAt, control: st.control }); } catch { /* evidence only */ } } };
   const refresh = () => {
     if (!controlPath) { if (st.ctl) disable('no-control-path'); return; }
-    let m; try { m = statSync(controlPath).mtimeMs; } catch { if (st.ctl || st.mtime !== -1) disable('control-removed'); st.mtime = -1; return; }
+    let m; try { m = statSync(controlPath).mtimeMs; } catch { const changed = st.ctl || st.mtime !== -1 || !st.reported; if (st.ctl || st.mtime !== -1) disable('control-removed'); st.mtime = -1; if (changed) report({ read: 'missing' }); return; }
     if (m === st.mtime) return;
-    let c; try { c = JSON.parse(readFileSync(controlPath, 'utf8')); } catch { disable('control-unreadable'); st.mtime = m; return; }
+    let c, text = null; try { text = readFileSync(controlPath, 'utf8'); c = JSON.parse(text); } catch { disable('control-unreadable'); st.mtime = m; report({ read: 'invalid', mtime: m, digest: text === null ? null : createHash('sha256').update(text).digest('hex') }); return; }
     st.mtime = m;
-    if (!c || c.enabled !== true) { disable('disabled'); return; }
+    const digest = createHash('sha256').update(text).digest('hex');
+    if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.enabled !== 'boolean') { disable('disabled'); report({ read: 'invalid', mtime: m, digest }); return; }
+    const said = { read: 'valid', enabled: c.enabled, mtime: m, digest, runId: typeof c.runId === 'string' ? c.runId : null };
+    if (c.enabled !== true) { disable('disabled'); report(said); return; }
     if (!st.ctl) st.gen++;
     st.ctl = { peers: new Set((c.peers || []).map(lc)), fromPeers: Array.isArray(c.fromPeers) && c.fromPeers.length ? new Set(c.fromPeers.map(lc)) : null, types: Array.isArray(c.types) ? new Set(c.types) : new Set(HANDOVER_TYPES), topics: Array.isArray(c.topics) && c.topics.length ? c.topics.map(lc) : null, sync: c.sync === true, syncTrace: c.syncTrace === true, replicate: c.replicate === true, dropPct: Math.max(0, Math.min(100, Number(c.dropPct) || 0)), delayMs: Math.max(0, Number(c.delayMs) || 0),
       burst: c.burst && c.burst.periodMs > 0 ? { deadMs: +c.burst.deadMs || 0, periodMs: +c.burst.periodMs, t0: +c.burst.t0 || 0 } : null, cutFrom: Number.isFinite(c.cutFrom) ? c.cutFrom : null, cutTo: Number.isFinite(c.cutTo) ? c.cutTo : null };
     if (st.seed !== c.seed) { st.seed = c.seed; st.rand = mulberry32((Number(c.seed) | 0) || 1); }
+    report(said);
   };
   /** Decide and act for ONE emission. `send` performs the real send and returns its promise. */
   const handle = (targetHex, type, payload, send, fromHex = null) => {
@@ -121,7 +137,14 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     // SCOPE: when the control names topics, only those topics' rounds.
     if (c.topics) { const tHex = lc(payload?.topicId ?? ''); if (!c.topics.some((pre) => tHex.startsWith(pre))) return send(); }
     const t = now();
-    const base = { at: t, type, from: fromShort, to: targetHex.slice(0, 10), corr: isRound && !isRepl ? corr.slice(0, 8) : '', topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRepl ? { sync: true, replicate: true } : (isRound ? {} : { sync: true })) };
+    // EVERY DECISION HAS AN EMISSION ID (Aster f05419f2), carried through the queue onto its release or discard and onto its
+    // OUTCOME: the row written when the real send settles. A pass or a release is a decision to hand the frame to the route. Only
+    // the outcome row says what the route answered: consumed, not-consumed, transport-error, no-verdict, rejected, threw.
+    const eid = ++st.eid;
+    const settle = (p) => { const ids = { eid, runId, relay: slot, type, topic: lc(payload?.topicId ?? '').slice(0, 12) }; const out = (result, extra = {}) => log({ at: now(), action: 'outcome', result, ...ids, ...extra });
+      let q; try { q = send(); } catch (e) { out('threw', { error: String(e?.message || e).slice(0, 80) }); throw e; }
+      return Promise.resolve(q).then((v) => { out(v === undefined || v === null ? 'no-verdict' : v.consumed === false ? (v.transportError ? 'transport-error' : 'not-consumed') : (v.consumed === true ? 'consumed' : 'no-verdict')); return v; }, (e) => { out('rejected', { error: String(e?.message || e).slice(0, 80) }); throw e; }); };
+    const base = { at: t, eid, runId, relay: slot, type, from: fromShort, to: targetHex.slice(0, 10), corr: isRound && !isRepl ? corr.slice(0, 8) : '', ...(isRound && !isRepl ? { corrFull: corr } : {}), topic: lc(payload?.topicId ?? '').slice(0, 12), ...(isRepl ? { sync: true, replicate: true } : (isRound ? {} : { sync: true })) };
     if (c.cutFrom !== null && t >= c.cutFrom && (c.cutTo === null || t < c.cutTo)) { log({ ...base, action: 'drop', why: 'cut', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.burst && ((((t - c.burst.t0) % c.burst.periodMs) + c.burst.periodMs) % c.burst.periodMs) < c.burst.deadMs) { log({ ...base, action: 'drop', why: 'burst', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
     if (c.dropPct > 0 && st.rand() * 100 < c.dropPct) { log({ ...base, action: 'drop', why: 'loss', delayMs: null }); return Promise.resolve({ consumed: false, faultDropped: true }); }
@@ -135,7 +158,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
       st.queues.set(targetHex, q);
       const gen = st.gen, due = t + c.delayMs;
       let resolve; const out = new Promise((res) => { resolve = res; });
-      const f = { type, from: base.from, to: base.to, corr: base.corr, topic: base.topic, resolve, done: false };
+      const f = { eid, type, from: base.from, to: base.to, corr: base.corr, topic: base.topic, resolve, done: false };
       q.pending.add(f);
       log({ ...base, action: 'delay', why: c.delayMs > 0 ? 'delay' : 'behind-queue', delayMs: c.delayMs });
       q.tail = q.tail.then(() => new Promise((res) => { const h = setTimeout(res, Math.max(0, due - now())); h.unref?.(); })).then(() => {
@@ -145,13 +168,13 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
         q.pending.delete(f);
         if (f.done || gen !== st.gen) return;                 // discarded by a disable (which logged it)
         f.done = true;
-        log({ at: now(), action: 'release', why: 'due', type, from: base.from, to: base.to, corr: base.corr, topic: base.topic, delayMs: now() - t });   // the ACTUAL wait
-        return Promise.resolve().then(send).then(resolve, (e) => resolve({ consumed: false, error: String(e?.message || e) }));
+        log({ at: now(), action: 'release', why: 'due', eid, runId, relay: slot, type, from: base.from, to: base.to, corr: base.corr, ...(base.corrFull ? { corrFull: base.corrFull } : {}), topic: base.topic, delayMs: now() - t });   // the ACTUAL wait
+        return Promise.resolve().then(settle).then(resolve, (e) => resolve({ consumed: false, error: String(e?.message || e) }));
       });
       return out;
     }
     log({ ...base, action: 'pass', why: 'eligible', delayMs: 0 });
-    return send();
+    return settle();
   };
   /** Wrap a manager CLASS. Idempotent per class. Returns an uninstall function. */
   const install = (ManagerClass) => {
@@ -170,7 +193,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
   };
   const start = () => { if (!st.timer) { st.timer = setInterval(refresh, pollMs); st.timer.unref?.(); } };
   const stop = () => { if (st.timer) clearInterval(st.timer); st.timer = null; disable('stopped'); for (const un of st.installed.splice(0)) un(); };
-  return { install, refresh, start, stop, state: st, counts: () => ({ ...st.counts }), rows: () => st.rows.slice() };
+  return { install, refresh, start, stop, state: st, counts: () => ({ ...st.counts }), rows: () => st.rows.filter((r) => r.action !== 'outcome'), allRows: () => st.rows.slice(), status: () => ({ ackAt: st.ackAt ?? null, control: st.control }) };
 }
 
 /**
@@ -228,11 +251,15 @@ if (process.env.TWO_ROOTS_FAULT_CONTROL && process.env.TWO_ROOTS_FAULT_PRELOAD =
       const mod = await import(url);
       if (typeof mod.AxonaManager?.prototype?._route !== 'function') status({ installed: false, why: 'AxonaManager has no _route or _send to wrap', module: file.replace(process.cwd(), '.') });
       else {
-        const sw = createFaultSwitch();
-        sw.install(mod.AxonaManager); sw.start();
+        let installedRow = null;
+        // every control read rewrites the status: what was read, and when
+        const sw = createFaultSwitch({ onControl: (a) => { if (installedRow) status({ ...installedRow, controlAck: true, ...a }); } });
+        sw.install(mod.AxonaManager);
         globalThis.__twoRootsFaultSwitch = sw;
         const obs = process.env.TWO_ROOTS_OBS_LOG ? (installObservationLog(mod.AxonaManager, { path: process.env.TWO_ROOTS_OBS_LOG }), typeof mod.AxonaManager.prototype.__twoRootsObsLog !== 'undefined') : false;
-        status({ installed: true, module: file.replace(process.cwd(), '.'), control: process.env.TWO_ROOTS_FAULT_CONTROL, observationLog: obs });
+        installedRow = { installed: true, module: file.replace(process.cwd(), '.'), controlPath: process.env.TWO_ROOTS_FAULT_CONTROL, observationLog: obs };
+        status({ ...installedRow, controlAck: false });
+        sw.start(); sw.refresh();
       }
     }
   } catch (e) { status({ installed: false, why: 'preload error: ' + String(e?.message || e) }); }

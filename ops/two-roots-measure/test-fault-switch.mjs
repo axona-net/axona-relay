@@ -263,8 +263,10 @@ async function emptyScene(name) {
 { // 8. the log file
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const c = sw.counts();
-  check('8 every row is also in the JSONL log, numbered without a gap; every delayed frame ends in exactly one release or one discard; and carries no full node id (10 hex of the target, 8 of the round id): counts by action add up to the rows written',
-    lines.length === c.pass + c.drop + c.delay + c.discard + c.release && lines.filter((l) => l.action === 'delay').length === lines.filter((l) => l.action === 'release' || l.action === 'discard').length && lines.every((l, i) => l.n === i + 1 && l.to.length === 10 && (l.from === null || l.from.length === 10) && l.corr.length <= 8 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)), JSON.stringify({ lines: lines.length, c }));
+  check('8 every row is also in the JSONL log, numbered without a gap; every delayed frame ends in exactly one release or one discard; and carries no full node id (10 hex of the target, 8 of the round id): counts by action add up to the rows written. Every frame the switch decided to hand to the route has exactly one outcome row of its own emission',
+    lines.length === c.pass + c.drop + c.delay + c.discard + c.release + c.outcome && lines.filter((l) => l.action === 'delay').length === lines.filter((l) => l.action === 'release' || l.action === 'discard').length && lines.every((l, i) => l.n === i + 1 && !JSON.stringify(l).match(/[0-9a-f]{40,}/)) && lines.filter((l) => l.action !== 'outcome').every((l) => l.to.length === 10 && (l.from === null || l.from.length === 10) && l.corr.length <= 8 && (Number.isInteger(l.eid) || l.why === 'sync-trace'))
+    // revision 7: every frame handed to the route (a pass or a release) has exactly ONE outcome row of the same emission, and nothing else has one. A traced sync frame is not a decision and has neither an emission id nor an outcome
+    && (() => { const handed = lines.filter((l) => (l.action === 'pass' || l.action === 'release') && l.why !== 'sync-trace').map((l) => l.eid).sort((a, b) => a - b), outs = lines.filter((l) => l.action === 'outcome').map((l) => l.eid).sort((a, b) => a - b); return outs.length >= 1 && new Set(outs).size === outs.length && JSON.stringify(handed) === JSON.stringify(outs); })(), JSON.stringify({ lines: lines.length, c }));
 }
 sw.stop();
 rmSync(dir, { recursive: true, force: true });

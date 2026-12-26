@@ -105,7 +105,7 @@ const d = {
   betweenRuns: async () => null,
   // This sim's kernel logs write 8 hex of a round id and nothing here captures the full id, so `fullRounds` is NOT given:
   // the sim cannot attribute a frame to a round by its full id, and says so by leaving that item unproven (Aster f14ff35a).
-  evidence: async () => ({ complete: true, problems: [], sources: Object.fromEntries(raw.map((p) => [p.name, 'obs'])), rows: raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t), faultRows: sw.rows().slice(n0) }),
+  evidence: async () => ({ complete: true, problems: [], sources: Object.fromEntries(raw.map((p) => [p.name, 'obs'])), rows: raw.flatMap((p) => p.logs.map((l) => ({ t: l.at, ev: l.ev, ctx: l.ctx, relay: p.name }))).sort((a, b) => a.t - b.t), faultRows: sw.rows().slice(n0).map((r) => ({ ...r, relay: raw.find((p) => r.from && p.hex.startsWith(r.from))?.name })) }),   // ONE switch serves all six peers here: a row is attributed to the peer that sent it
   // THE READER IS A PARTICIPANT (Aster 709b3341). Its id is drawn for a stated RANK among the six by distance to the topic
   // (1 closest, 7 farther than all six). The default reader is rank 7 and refuses a root outright. Every participant, the
   // reader included, is counted for a root from the reader's first link until after it has gone. The id union is read from

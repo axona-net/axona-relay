@@ -64,7 +64,7 @@ console.log('test-controller-r5: the cases returned on revision 4');
   const afterDone = await rows((e) => { const t = e.rows.find((r) => r.ev === 'merge-complete').t; for (const r of e.faultRows) r.at = t + 251; });
   const inSlack = await rows((e) => { const t = e.rows.find((r) => r.ev === 'merge-offer').t; e.faultRows[0].at = t - 200; });
   const otherRun = await one({ rowRunId: 'another-run' }), noRunId = await rows((e) => { for (const r of e.faultRows) delete r.runId; });
-  const corr1 = await rows((e) => { for (const r of e.faultRows) r.corr = r.corr.slice(0, 1); }), corr7 = await rows((e) => { for (const r of e.faultRows) r.corr = r.corr.slice(0, 7); });
+  const corr1 = await rows((e) => { for (const r of e.faultRows) if (r.corr) r.corr = r.corr.slice(0, 1); }), corr7 = await rows((e) => { for (const r of e.faultRows) if (r.corr) r.corr = r.corr.slice(0, 7); });
   const noMap = await one({ noCorrMap: true }), twoFull = await one({ corrAmbiguous: true });
   // one full id that a one-character id is the start of, on both streams: still refused, because one character cannot name a round
   const mapped1 = await rows((e) => { e.fullRounds = ['c'.repeat(32)]; for (const r of e.faultRows) r.corr = 'c'; for (const o of e.rows) o.ctx.corr = 'c'; });
