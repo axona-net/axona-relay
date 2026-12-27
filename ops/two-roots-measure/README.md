@@ -629,3 +629,16 @@ needs one pair listed by both ends. `counts()` gives what the last read counted.
 NOT built: `expectedRoot` (the sheet's item 13 does not say how the expected root is computed), and whatever fetches a
 real relay's dump. `test-census.mjs`: 6 checks on fakes. 18 mutants, 18 caught, after one case was added for a listing
 unreturned from side A.
+
+## The two drivers that write (`write-drivers.mjs` `makeWriters`)
+
+The controller's `writeEachSide` and `seatEachSide`, built on a `publish` and a `seat` handed in for each side, each local
+to its group. `tok.live()` is asked before EVERY write and every seat; once it says no, nothing more is sent. One write is
+in flight at a time (A1 B1 A2 B2 ...) and the driver's promise stays open until its last write has settled. A key is a
+write that was CONFIRMED with a full 64-hex id. A write that is not confirmed, has no full id, repeats an id, or throws,
+is thrown with its side and number: it may have landed, so it is never dropped from the list in silence. The run must say
+`writesPerSide`; the driver guesses no count. A body names the run, the side and the write's number, and no node id.
+
+NOT built: the real `publish` and `seat` of each group (a client local to that group's bridge), and so nothing here has
+written to any mesh. `test-write-drivers.mjs`: 6 checks on fakes. 21 mutants, 21 caught; a 22nd was malformed and never
+ran, and is not counted.
