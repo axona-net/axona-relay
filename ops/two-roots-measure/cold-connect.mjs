@@ -42,12 +42,11 @@ export async function captureAttempt({ ends, now = () => performance.now(), slee
     // each end sends its tag once, as soon as BOTH ends report open
     if (rec.openMs.a !== null && rec.openMs.b !== null) for (const k of ['a', 'b']) if (rec.sentMs[k] === null && rec.sendError[k] === null) { try { await ends[k].send(tag[k]); rec.sentMs[k] = el(); } catch (e) { rec.sendError[k] = String(e?.message || e).slice(0, 80); } }
     if (rec.sendError.a !== null || rec.sendError.b !== null) { look(); return done('send-threw', `end ${rec.sendError.a !== null ? 'a' : 'b'} reported its channel open and its send threw: ${rec.sendError.a ?? rec.sendError.b}`); }
-    if (rec.deliveredMs.aToB !== null && rec.deliveredMs.bToA !== null) return done('pass', null);
+    if (rec.deliveredMs.aToB !== null && rec.deliveredMs.bToA !== null && rec.deliveredMs.aToB <= windowMs && rec.deliveredMs.bToA <= windowMs) return done('pass', null);
     if (el() >= windowMs) break;
     await sleep(pollMs);
   }
   look();
-  if (rec.deliveredMs.aToB !== null && rec.deliveredMs.bToA !== null && rec.endedMs === null) { /* arrived at the last look, after the window: it is recorded and it is late */ }
   const notOpen = ['a', 'b'].filter((k) => rec.openMs[k] === null);
   if (notOpen.length) return done('no-open', `end ${notOpen.join(' and ')} did not report its channel open inside ${windowMs} ms${['a', 'b'].some((k) => rec.connectedMs[k] !== null) ? ' (a connection was reported)' : ' (no connection was reported)'}`);
   const lost = [['aToB', 'a to b'], ['bToA', 'b to a']].filter(([d]) => rec.deliveredMs[d] === null || rec.deliveredMs[d] > windowMs);

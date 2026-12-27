@@ -59,5 +59,11 @@ console.log('test-cold-connect: the first connection of two peers, timed and tol
   const noWindow = await bad({ windowMs: undefined }), noSend = await bad({ ends: { a: { dial: async () => {}, state: () => ({}), received: () => [] }, b: world().ends.b } }), noDial = await bad({ ends: { a: { state: () => ({}), send: async () => {}, received: () => [] }, b: world().ends.b } });
   check('5 NOTHING IS GUESSED: an attempt with no window is refused; so are an end that cannot send and a first end that cannot dial', /window/.test(noWindow) && /end a has no send/.test(noSend) && /no dial/.test(noDial), J([noWindow, noSend, noDial]));
 }
+{ // 6 a tag first seen at a look that falls AFTER the window is late, whatever the poll's step
+  const edge = await run({ a: { latencyMs: 9_938 } }, 10_005), inTime = await run({ a: { latencyMs: 9_928 } }, 10_005);
+  check('6 SEEN AFTER THE WINDOW IS LATE: with a window of 10,005 ms and a look every 10 ms, a tag that arrives at 10,008 ms is first seen at the look of 10,010 ms: the verdict is open-zero-delivery naming a to b, with the late time kept in the record. The same tag arriving at 9,998 ms is seen at 10,000 ms and passes',
+    edge.r.verdict === 'open-zero-delivery' && edge.r.why.includes('a to b') && !edge.r.why.includes('b to a') && edge.r.deliveredMs.aToB === 10_010 && inTime.r.verdict === 'pass' && inTime.r.deliveredMs.aToB === 10_000,
+    J([edge.r.verdict, edge.r.why, edge.r.deliveredMs, inTime.r.verdict, inTime.r.deliveredMs]));
+}
 console.log(`\ntest-cold-connect: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
