@@ -916,3 +916,12 @@ The computed rank must be the run's and must be what the reader reports. No id, 
 rank and shuts the reader item. Red first: `test-controller-r13.mjs` against `f03e3af`, where a reader one bit from the
 topic that said "rank 7" cleared. 10 mutants, all caught after one case was added. NOT built: serving, region and mesh
 read from the reader's own dump and checked against seven role dumps.
+
+### The controller's heartbeat
+
+`controller-heartbeat.mjs`: `makeHeartbeat({ L, runId, write, now, everyMs })`. `beat()` writes `{ runId, at, n }` to the
+path the release watchdog reads, n rising from 1; a write that fails is reported and its number is not used again;
+`due()` is true at 10 s; after `stop()` nothing is written. The test reads each beat back through the watchdog's own
+`decide()`, so the two agree on the file: a beat when due keeps the watchdog waiting, and a stopped heartbeat releases
+90 s after the last change. 14 mutants: 13 caught by a check, one by the suite crashing. NEVER STARTED: the glue that
+starts a run owns it, and that glue is not built.
