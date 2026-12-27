@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // two-roots-measure / cold-connect-run.mjs
 // THE RUNNER of the cold-connection capture. RUN BY HAND, never by the suite.
-//   node cold-connect-run.mjs <kernel worktree> <relay checkout> <out.jsonl> <attempts> [windowMs] [link-cut]
+//   node cold-connect-run.mjs <kernel worktree> <relay checkout> <out.jsonl> <attempts> [windowMs] [mode]
+// mode is any of these words joined by +: plain, link-cut (the link cut installed, cutting nothing), one-side (only end a
+// dials: b is not told of a, so no attempt is replaced), sync (a signal is handed over at once, not in a microtask).
 // Each attempt is a FRESH node process: two kernel MeshManagers on real RTCPeerConnection (node-datachannel), signalled by
 // direct calls, NO bridge, NO ICE server, host candidates only. Nothing leaves this machine; no relay and no bridge is
 // touched. One JSON line per attempt goes to <out.jsonl>: the capture, the wall time, this machine's 1-minute load, and
@@ -17,18 +19,19 @@ import { captureAttempt, captureSeries } from './cold-connect.mjs';
 const args = process.argv.slice(2);
 if (args[0] === '--child') {
   const [, K, R, win, withCut] = args, windowMs = Number(win);
-  const linkCut = withCut === 'link-cut' ? (await import('./link-cut.mjs')).installLinkCut : null;   // as the three link-cut suites set their peers up: installed, cutting nothing
+  const mode = String(withCut || 'plain'), oneSide = mode.includes('one-side'), syncSignal = mode.includes('sync');
+  const linkCut = mode.includes('link-cut') ? (await import('./link-cut.mjs')).installLinkCut : null;   // as the three link-cut suites set their peers up: installed, cutting nothing
   const ndc = await import(createRequire(join(R, 'package.json')).resolve('node-datachannel/polyfill'));
   globalThis.RTCPeerConnection = ndc.RTCPeerConnection; globalThis.RTCSessionDescription = ndc.RTCSessionDescription; globalThis.RTCIceCandidate = ndc.RTCIceCandidate;
   const { MeshManager } = await import(pathToFileURL(join(K, 'src/transport/web/mesh.js')).href);
   const P = {}, t0 = performance.now();
   const mk = (name, other) => { const events = [], got = [];
-    const m = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }); return true; }, log: (ev) => events.push([Math.round(performance.now() - t0), ev]) });
+    const m = new MeshManager({ sendSignal: (to, payload) => { const hand = () => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }; if (syncSignal) hand(); else queueMicrotask(hand); return true; }, log: (ev) => events.push([Math.round(performance.now() - t0), ev]) });
     m._iceConfig = () => ({ iceServers: [] }); m.setMyId(name); if (linkCut) linkCut(m); m.onMessage((from, payload) => { if (payload && typeof payload.tag === 'string') got.push(payload.tag); });
     return { mesh: m, events, got, other }; };
   P.a = mk('a', 'b'); P.b = mk('b', 'a');
   const end = (k) => ({ state: () => ({ connected: P[k].mesh._peers?.get(P[k].other)?.pc?.connectionState === 'connected', open: P[k].mesh.isConnected(P[k].other) }), send: async (tag) => { P[k].mesh.send(P[k].other, { type: 'cold-probe', tag }); }, received: () => P[k].got.slice() });
-  const ends = { a: { ...end('a'), dial: async () => { P.a.mesh.onPeerList(['b']); } }, b: { ...end('b'), dial: async () => { P.b.mesh.onPeerJoined('a'); } } };
+  const ends = { a: { ...end('a'), dial: async () => { P.a.mesh.onPeerList(['b']); } }, b: { ...end('b'), dial: async () => { if (!oneSide) P.b.mesh.onPeerJoined('a'); } } };
   let rec; try { rec = await captureAttempt({ ends, windowMs }); } catch (e) { rec = { verdict: 'attempt-threw', why: String(e?.message || e).slice(0, 120) }; }
   if (rec.verdict !== 'pass') rec.events = { a: P.a.events.slice(0, 60), b: P.b.events.slice(0, 60) };
   rec.names = { a: P.a.events.slice(0, 40).map((e) => e[1]).join('>'), b: P.b.events.slice(0, 40).map((e) => e[1]).join('>') };   // the order of event names, always

@@ -844,3 +844,25 @@ WHAT THAT DOES AND DOES NOT SHOW. It accounts for the four real-WebRTC test fail
 and `teardown` at the accepting end, because the harness calls `onPeerList` at one end and `onPeerJoined` at the other),
 node-datachannel, or this harness's direct signalling. It says nothing of a connection made through a bridge, of
 browsers, or of production, where a retry exists. It does not explain the in-memory sim's one `no-split`.
+
+### The cold-connection capture, cut four ways (07:35Z to 07:50Z, 2026-12-27)
+
+The runner takes a mode, words joined by `+`: `plain`, `link-cut`, `one-side` (only end a dials; b is not told of a, so
+no attempt is replaced), `sync` (a signal is handed over at once, not in a microtask). 1,800 attempts each, 3 s window,
+fresh process per attempt, file `ops/testnet-standing-20261220/cold-connect-20261227-0737Z-modes.jsonl` in the workspace:
+
+| mode | attempts | never opened | `attempt-replaced` logged |
+|---|---|---|---|
+| plain | 1,800 | 18 | in all 1,800 |
+| one-side | 1,800 | 21 | in none |
+| sync | 1,800 | 18 | in all 1,800 |
+| one-side+sync | 1,800 | 25 | in none |
+
+Every failure is `no-open`. With the earlier 1,803 that is 104 of 9,003, 1 in 87. The rate does not move with the
+replaced attempt or with how the signal is handed over, so neither is the cause. In every failure each end has logged
+the other's first candidate and its own, logs no `flush-ice-failed`, and then logs no further ICE state.
+
+READ in the kernel (`src/transport/web/mesh.js` at `7c0c3fc`), not changed: a candidate that arrives before the remote
+description is queued and flushed after it; one that arrives later is added directly. What is left is below that: the
+ICE connectivity checks of node-datachannel on this machine's host candidates, or something in how the kernel feeds them
+that these event names do not show. That is where the capture stops. It does not say which.
