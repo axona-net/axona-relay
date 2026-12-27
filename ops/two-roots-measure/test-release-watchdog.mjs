@@ -122,10 +122,11 @@ console.log('test-release-watchdog: the watchdog that releases a cut inside runn
   check('8 A WRITE THAT LANDS AFTER THE ACKNOWLEDGEMENTS DOES NOT LEAVE A CUT BEHIND A GOOD REPORT: all six relays acknowledge the disabled controls, and then the old writer puts an ENABLED control for side A on disk. The watchdog does not report ok over it: when it ends, the three files on disk read disabled, and so do the relays at their next look',
     o.ended === 'released' && (o.report.ok === false || (controlsDisabled(w.L, w.io) && w.cutOff())), J([o.report.ok, o.report.acknowledged, controlsDisabled(w.L, w.io), w.cutOff()]));
   // and the writer itself: once the watchdog has released, the run's own drivers write no enabled control
+  const before = await (await world({ cut: false })).d.released(), latched = await w.d.released();
   const cutAgain = await w.d.linkCut({}, tok); let frameAgain = 'wrote'; try { await w.d.setControl({ dropPct: 0, delayMs: 0, topics: ['aaaaaaaaaaaa'] }, tok); } catch (e) { frameAgain = String(e.message); }
   await w.io.sleep(1000);
-  check('8b AFTER A RELEASE THE RUN\'S OWN DRIVERS CUT NOTHING: a link cut asked after the watchdog released is refused and writes nothing; so is a frame control. The relays still read disabled',
-    cutAgain.acknowledged === false && /watchdog/.test(String(cutAgain.problem)) && /watchdog/.test(frameAgain) && controlsDisabled(w.L, w.io) && w.cutOff() && w.frameOff(), J([cutAgain, frameAgain, controlsDisabled(w.L, w.io)]));
+  check('8b AFTER A RELEASE THE RUN\'S OWN DRIVERS CUT NOTHING, AND SAY WHY: the latch driver reads false on a run no watchdog has released, and the watchdog\'s own reason once it has. A link cut asked after the watchdog released is refused and writes nothing; so is a frame control. The relays still read disabled',
+    before === false && /deadline/.test(String(latched?.why)) && cutAgain.acknowledged === false && /watchdog/.test(String(cutAgain.problem)) && /watchdog/.test(frameAgain) && controlsDisabled(w.L, w.io) && w.cutOff() && w.frameOff(), J([cutAgain, frameAgain, controlsDisabled(w.L, w.io)]));
   w.end();
 }
 { // 9 who acknowledged (finding 2, the controls)

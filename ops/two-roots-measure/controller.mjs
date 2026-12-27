@@ -287,6 +287,12 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   };
   class Foreign extends Error {}
   class ControlLost extends Error {}
+  // R28 (revision 11; Aster ea170ced). THE RELEASE LATCH. When a release watchdog has released this run, the measurement is
+  // CLOSED: the run ends as `watchdog-released`, whatever it had shown, and nothing more is written. The latch is asked with
+  // every look at the controls, through the cut hold, and once more after the clean-up. A latch that cannot be read at the end
+  // closes the measurement too.
+  class Released extends Error {}
+  const latch = async () => { if (typeof d.released !== 'function') return; const r = await d.released(run); if (r) throw new Released(typeof r === 'string' ? r : (typeof r?.why === 'string' ? r.why : 'the release watchdog released this run')); };
   // R16: with a roster, EVERY snapshot is checked. A root that is not one of the six on its own side ends the run.
   // R26 (revision 9): once the two claims are frozen, EVERY reading of the roots is compared with them. An epoch that differs
   // from the frozen one latches `changed`; a frozen claimant read with no epoch latches `unknown`. Neither is ever cleared.
@@ -326,8 +332,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     if (cutAck?.acknowledged !== true) { rep.outcome = 'cut-unverified'; rep.cutProblem = cutAck?.problem ?? 'the cut was not acknowledged applied at every relay'; return rep; }
     let controlLost = null;
     // asked at every poll from the cut to the removal of the frame control, not only in the hold (Aster f3766708)
-    const controls = async () => { if (typeof d.controlCheck !== 'function' || !frameTouched) return; const c = await d.controlCheck(run); if (c?.ok !== true) throw new ControlLost(c?.problem ?? 'a control could not be read as written'); };
-    const hold = await waitFor('the cut hold', async () => { if (typeof d.controlCheck === 'function') { const c = await d.controlCheck(run); if (c?.ok !== true) { controlLost = c?.problem ?? 'a control could not be read as written'; return true; } } return !(await d.separated()); }, run.cutMs, run.checkMs ?? 1000, { anyTime: true });
+    const controls = async () => { await latch(); if (typeof d.controlCheck !== 'function' || !frameTouched) return; const c = await d.controlCheck(run); if (c?.ok !== true) throw new ControlLost(c?.problem ?? 'a control could not be read as written'); };
+    const hold = await waitFor('the cut hold', async () => { await latch(); if (typeof d.controlCheck === 'function') { const c = await d.controlCheck(run); if (c?.ok !== true) { controlLost = c?.problem ?? 'a control could not be read as written'; return true; } } return !(await d.separated()); }, run.cutMs, run.checkMs ?? 1000, { anyTime: true });
     rep.controlWatched = typeof d.controlCheck === 'function';
     if (controlLost !== null) { rep.outcome = 'control-lost'; rep.controlProblem = controlLost; rep.afterMs = hold.ms; return rep; }
     if (hold.ok) { rep.outcome = 'separation-broken'; rep.afterMs = hold.ms; return rep; }
@@ -505,6 +511,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   } catch (e) {
     if (e instanceof Stop) { rep.outcome = 'stopped'; rep.stop = e.message; }
     else if (e instanceof ControlLost) { rep.outcome = 'control-lost'; rep.controlProblem = e.message; }
+    else if (e instanceof Released) { rep.priorOutcome = rep.outcome; rep.outcome = 'watchdog-released'; rep.watchdog = e.message; }
     else if (e instanceof Foreign) { rep.outcome = 'foreign-root'; rep.rosterOk = false; rep.rosterProblem = e.message; }
     else if (e instanceof Deadline) { rep.priorOutcome = rep.outcome; rep.outcome = 'deadline'; rep.deadline = e.cap !== null ? `${e.message} did not answer inside the ${e.cap} ms a single call has` : `the run's bound of ${bound - reserve} ms passed at ${e.message}`; }
     else { rep.outcome = 'error'; rep.error = String(e?.message || e); }
@@ -539,6 +546,9 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     rep.elapsedMs = mono() - m0; rep.boundMs = bound;
     rep.withinBound = rep.outcome !== 'deadline' && rep.priorOutcome !== 'deadline' && rep.elapsedMs <= bound;
     rep.usable = rep.evidenceComplete === true && rep.suspect === false && rep.cleanup.ok && rep.withinBound;   // may its figures be quoted at all
+    // R28: the last look at the latch, after the clean-up and before the gate.
+    if (typeof d.released === 'function' && rep.outcome !== 'watchdog-released') { let r = null; try { r = await d.released(run); } catch (e) { r = `the release latch could not be read (${String(e?.message || e).slice(0, 60)})`; }
+      if (r) { rep.priorOutcome = rep.outcome; rep.outcome = 'watchdog-released'; rep.watchdog = typeof r === 'string' ? r : (typeof r?.why === 'string' ? r.why : 'the release watchdog released this run'); } }
     rep.gate = gateOf(rep);
     rep.endedAt = now();
     closed = true;

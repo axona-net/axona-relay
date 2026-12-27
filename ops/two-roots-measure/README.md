@@ -801,3 +801,18 @@ the restart watchdog of `rollback.mjs` only. NOT started against anything.
 file read enabled cannot be acknowledged as disabled, so the separate file check in the disarm is a second guard; and a
 wrong file is rewritten in the pass that finds it, after which its acknowledgement is lacking. The first pass of mutants
 caught 14: the suite could not tell one binding rule from another until check 11 spoiled them one at a time.
+
+## R28: the controller reads the release latch
+
+A release by the watchdog CLOSES the measurement in the controller's own report. `d.released(run)` (optional; over the
+run's files it is `makeDrivers(...).released()`, which reads `watchdog-released.json`) is asked with every look at the
+controls, at every poll of the cut hold, and once more after the clean-up. Released: the run ends as `watchdog-released`
+with the watchdog's reason, the earlier outcome kept as `priorOutcome`, its gate shut, and nothing further is called: no
+write, no reader. A latch that cannot be read at the last look closes the measurement too. Seen red on `22e342a`: the
+latch was never asked. `test-controller-r11.mjs`: 3 checks. 8 mutants, 8 caught after check C was added for one survivor
+(a release seen in the middle of a run must stop it there, not only be found at the end).
+
+THE GLUE'S HEARTBEAT DUTY, not built: whatever runs the controller on the six real relays rewrites
+`controller-heartbeat.json` as `{ runId, at, n }`, with `n` rising, at least every 10 s while the controller makes
+progress. The watchdog reads a change of content, not the stamp. A controller with no latch driver is not refused: in a
+gated run that should become a preflight requirement, with the watchdog itself.

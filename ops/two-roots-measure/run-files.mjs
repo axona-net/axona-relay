@@ -82,6 +82,8 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
   return {
     /** Preflight: a disabled control per side, of this run, carrying a fresh challenge. Returns what preflight is told for each slot. */
     async challenge(nonce) { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId, challenge: nonce })); const a = await acked(w); return { ...a, challenge: nonce, forSlot: (slot) => ({ path: L.linkControl(sideOf(slot)), digest: w[sideOf(slot)].digest, challenge: nonce }) }; },
+    /** The controller's latch driver: false while no watchdog has released this run, else { why } as the watchdog wrote it. A marker that does not parse THROWS. */
+    async released() { let text; try { text = io.read(releasedMarker(L)); } catch { return false; } const m = JSON.parse(text); return { why: typeof m?.why === 'string' ? m.why : 'the release watchdog released this run', at: m?.at ?? null }; },
     async linkCut(run, tok) { if (isReleased(L, io)) return { acknowledged: false, problem: RELEASED }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
     async linkRelease() { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId })); const a = await acked(w); return a.acknowledged ? { acknowledged: true, assisted: false } : a; },
     /** During the hold: is each side's control still the text this module wrote, and does every relay still report reading it? */
