@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { mkdtempSync, writeFileSync, rmSync, utimesSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createLinkCutControl } from './link-cut-control.mjs';
+import { candidateSink, loopbackVerdict } from "./loopback-candidates.mjs";
+const CAND = {};
 const [K, R] = process.argv.slice(2);
 if (!K || !R) { console.error('usage: test-link-cut-control.mjs <kernel worktree> <relay checkout>'); process.exit(2); }
 process.env.CUTOVER = '1';
@@ -27,8 +29,8 @@ const clearControl = () => { if (existsSync(control)) rmSync(control); ctl.refre
 const domain = new AxonaDomain(); const BY = {};                    // signalling by CURRENT handle
 async function mk(handle, i) {
   const lat = 40 + i * 0.01, lng = -70 + i * 0.01; const id = await createNodeIdentity({ lat, lng }); const me = { handle };
-  const mesh = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { BY[to]?.mesh.onSignal(me.handle, payload); } catch { /* */ } }); return true; }, log: () => {} });
-  mesh._iceConfig = () => ({ iceServers: [] }); mesh.setMyId(handle);
+  const mesh = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { BY[to]?.mesh.onSignal(me.handle, payload); } catch { /* */ } }); return true; }, log: candidateSink(CAND, handle) });
+  mesh._iceConfig = () => ({ iceServers: [], bindAddress: '127.0.0.1' }); mesh.setMyId(handle);
   const transport = new WebRTCTransport({ log: () => {} }); await transport.start(fromHex(id.id), mesh);
   const node = new NeuronNode({ id: fromHex(id.id), lat, lng }); node.transport = transport;
   const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, mergeCapable: true }); await peer.start();
@@ -73,5 +75,10 @@ check('5 RELEASE DIALS NOTHING, AND THE DOOR IS OPEN AGAIN: with the control fil
 
 ctl.stop(); rmSync(dir, { recursive: true, force: true });
 for (const p of [a, b]) { try { await p.peer.stop(); p.mesh.dispose(); } catch { /* */ } } try { ndc.RTCPeerConnection?.cleanup?.(); } catch { /* */ }
+{
+  const v = loopbackVerdict(CAND);
+  check("6 THE PEERS WERE ON LOOPBACK, CHECKED: every local candidate any mesh in this run gathered, the ones that came back under new handles included, was host / udp / 127.0.0.1, and every mesh gathered at least one. A bind that was ignored fails here", v.ok, JSON.stringify(v.problems));
+  console.log(`    local candidates seen: ${v.candidates} over ${v.ends} ends`);
+}
 console.log(`\ntest-link-cut-control: ${passed} passed, ${failed} failed`);
 setTimeout(() => process.exit(failed ? 1 : 0), 300);

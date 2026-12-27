@@ -8,6 +8,8 @@
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { installLinkCut } from './link-cut.mjs';
+import { candidateSink, loopbackVerdict } from "./loopback-candidates.mjs";
+const CAND = {};
 const [K, R] = process.argv.slice(2);
 if (!K || !R) { console.error('usage: test-link-cut-peers.mjs <kernel worktree> <relay checkout>'); process.exit(2); }
 process.env.CUTOVER = '1';
@@ -24,8 +26,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const domain = new AxonaDomain(); const P = {};
 async function mk(name, i) {
   const lat = 40 + i * 0.01, lng = -70 + i * 0.01; const id = await createNodeIdentity({ lat, lng });
-  const mesh = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }); return true; }, log: () => {} });
-  mesh._iceConfig = () => ({ iceServers: [] }); mesh.setMyId(name);
+  const mesh = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }); return true; }, log: candidateSink(CAND, name) });
+  mesh._iceConfig = () => ({ iceServers: [], bindAddress: '127.0.0.1' }); mesh.setMyId(name);
   const transport = new WebRTCTransport({ log: () => {} }); await transport.start(fromHex(id.id), mesh);
   const node = new NeuronNode({ id: fromHex(id.id), lat, lng }); node.transport = transport;
   const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, mergeCapable: true }); await peer.start();
@@ -71,5 +73,10 @@ check('4 AFTER RELEASE (ASSISTED): nothing reconnects on its own in 2 s (no brid
   JSON.stringify({ quiet, ms, roots: r2.map((p) => p.name), end: end.size, sameSet, aEv: [...new Set(P.a.logs)].filter((e) => /merge|split|verify/.test(e)), bEv: [...new Set(P.b.logs)].filter((e) => /merge|split|verify/.test(e)) }));
 console.log(`     observed: one root ${ms} ms after the assisted redial began (${Date.now() - t0} ms incl. settle); merge rows at a: ${[...new Set(P.a.logs)].filter((e) => /^merge-/.test(e)).join(' ') || 'none'}`);
 for (const p of Object.values(P)) { try { p.cut.uninstall(); await p.peer.stop(); p.mesh.dispose(); } catch { /* */ } } try { ndc.RTCPeerConnection?.cleanup?.(); } catch { /* */ }
+{
+  const v = loopbackVerdict(CAND);
+  check("5 THE PEERS WERE ON LOOPBACK, CHECKED: every local candidate either mesh gathered in this run, the redial included, was host / udp / 127.0.0.1, and each mesh gathered at least one. A bind that was ignored fails here", v.ok, JSON.stringify(v.problems));
+  console.log(`    local candidates seen: ${v.candidates} over ${v.ends} ends`);
+}
 console.log(`\ntest-link-cut-peers: ${passed} passed, ${failed} failed`);
 setTimeout(() => process.exit(failed ? 1 : 0), 300);

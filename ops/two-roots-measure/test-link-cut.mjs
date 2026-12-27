@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { installLinkCut } from './link-cut.mjs';
+import { loopbackVerdict } from "./loopback-candidates.mjs";
 
 const [K, R] = process.argv.slice(2);
 if (!K || !R) { console.error('usage: test-link-cut.mjs <kernel worktree> <relay checkout>'); process.exit(2); }
@@ -25,7 +26,7 @@ const P = {}; const ice = [];
 const mk = (name, other) => {
   const logs = [];
   const m = new MeshManager({ sendSignal: (to, payload) => { queueMicrotask(() => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }); return true; }, log: (ev, ctx) => logs.push({ at: Date.now(), ev, ctx }) });
-  m._iceConfig = () => { ice.push(name); return { iceServers: [] }; };   // NO STUN, NO TURN: nothing outside this machine is asked anything
+  m._iceConfig = () => { ice.push(name); return { iceServers: [], bindAddress: '127.0.0.1' }; };   // NO STUN, NO TURN: nothing outside this machine is asked anything
   m.setMyId(name);
   const got = []; m.onMessage((from, payload) => got.push({ from, payload }));
   const lost = []; m.onPeerLost?.((id, why) => lost.push({ at: Date.now(), id, why }));
@@ -84,5 +85,11 @@ console.log('test-link-cut: the link cut on two real WebRTC peers (one process, 
 }
 for (const p of Object.values(P)) { try { p.cut.uninstall(); p.mesh.dispose(); } catch { /* */ } }
 try { ndc.RTCPeerConnection?.cleanup?.(); } catch { /* */ }
+{
+  const by = {}; for (const k of ["a", "b"]) by[k] = P[k].logs.filter((l) => l.ev === "ice-candidate-local").map((l) => ({ type: l.ctx?.type ?? null, proto: l.ctx?.proto ?? null, addr: l.ctx?.addr ?? null }));
+  const v = loopbackVerdict(by);
+  check("5 THE PEERS WERE ON LOOPBACK, CHECKED: every local candidate either end gathered in this run, redials included, was host / udp / 127.0.0.1, and each end gathered at least one. A bind that was ignored fails here", v.ok, JSON.stringify(v.problems));
+  console.log(`    local candidates seen: ${v.candidates} over ${v.ends} ends`);
+}
 console.log(`\ntest-link-cut: ${passed} passed, ${failed} failed`);
 setTimeout(() => process.exit(failed ? 1 : 0), 300);
