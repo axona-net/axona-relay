@@ -86,6 +86,7 @@
 import { createHash } from 'node:crypto';
 import { scoreRounds, summarize, faultSummary, judge } from './score.mjs';
 import { HANDOVER_TYPES } from './fault-switch.mjs';
+import { predictRoot } from './expected-root.mjs';
 
 // R13: run 0 of the run sheet, and the sheet's own limits. Real mode runs THIS and refuses anything else.
 const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') freeze(v); return Object.freeze(o); };
@@ -338,6 +339,13 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // R12: with a roster, a root that is not one of the six on its own side is another node's root. The run measures nothing.
     const inRoster = Array.isArray(roster) ? true : null;                // rootsNow has already refused any other
     step('two roots read, one per side');
+    // R23 (revision 8; Aster 1f121db7). THE EXPECTED ROOT is computed HERE, once, from the two claims as they stand under
+    // the cut and before the release: full ids, epochs, the full topic id and the relays' region-roles setting, by the
+    // kernel's own pairwise order (expected-root.mjs). What is missing makes it unproven. Nothing read later changes it.
+    const claims = Object.freeze(two.map((r) => Object.freeze({ id: r.id, epoch: r.epoch })));
+    const regionRoles = typeof d.regionRoles === 'function' ? await ask('the region-roles setting', () => d.regionRoles(run)) : undefined;
+    const prediction = predictRoot({ topicId: topic.full, claims, regionRoles });
+    rep.prediction = { proven: prediction.proven, rule: prediction.rule, versioned: prediction.versioned, why: prediction.why, winner: prediction.winner === null ? null : p10(prediction.winner), epochs: claims.map((c) => ({ id: p10(c.id), epoch: c.epoch ?? null })) };
     await ask('the controls before the release', controls);          // both controls as written, through the read of the split
     const rel = await ask('the release', () => d.linkRelease(run), true); rep.releasedAt = now();
     if (rel?.acknowledged !== true) { rep.outcome = 'release-unverified'; rep.releaseProblem = rel?.problem ?? 'not acknowledged at every relay'; return rep; }
@@ -348,8 +356,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     else { const e = await waitFor('the first edge', async () => { await controls(); return d.edgeRestored(); }, run.edgeBudgetMs ?? run.budgetMs, run.pollMs ?? 250); rep.releaseToEdgeMs = e.ok ? e.ms : null; if (!e.ok) { rep.outcome = 'timeout'; rep.timeoutAt = 'no edge between the groups'; } else step('first edge restored', { ms: e.ms }); }
     if (rep.outcome !== 'timeout') {
       // R5: the sample that first shows one root is the one kept. It is not read again.
-      let sole = null;
-      const one = await waitFor('one root', async () => { await controls(); const r = await rootsNow(); if (r.length === 1 && isId(r[0].id)) { sole = r[0].id; return true; } return false; }, run.budgetMs, run.pollMs ?? 250);
+      let sole = null, soleEpoch;
+      const one = await waitFor('one root', async () => { await controls(); const r = await rootsNow(); if (r.length === 1 && isId(r[0].id)) { sole = r[0].id; soleEpoch = r[0].epoch; return true; } return false; }, run.budgetMs, run.pollMs ?? 250);
       if (!one.ok) { rep.outcome = 'timeout'; rep.timeoutAt = 'no single root'; }
       else {
         rep.edgeToRootMs = one.ms; step('one root', { ms: rep.edgeToRootMs });
@@ -361,7 +369,11 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
         rep.stable = steady; rep.soleRoot = sole;
         rep.rosterOk = inRoster === null ? null : member(sole) !== null;
         rep.watchWindowsOk = steady && run.settleMs > 0 && run.cleanMs > 0 && settled?.ok === false && settled.ms >= run.settleMs && clean?.ok === false && clean.ms >= run.cleanMs;
-        rep.expectedRootOk = typeof d.expectedRoot === 'function' ? (await ask('the expected root', () => d.expectedRoot(run))) === sole : null;
+        // R23: the survivor against the prediction made before the release. A prediction that is unproven, or that came
+        // from an unversioned claim (epoch 0: the distance fallback, not the versioned merge this trial is of), opens nothing.
+        rep.expectedRootOk = prediction.proven === true && prediction.versioned === true && prediction.winner === sole;
+        // flagged apart: the survivor's claim is not the one that was frozen (its epoch moved between the cut and the read)
+        const frozen = claims.find((c) => c.id === sole) ?? null; rep.claimChanged = frozen === null ? null : frozen.epoch !== soleEpoch;
         rep.outcome = steady ? 'converged' : 'unstable';
       }
     }

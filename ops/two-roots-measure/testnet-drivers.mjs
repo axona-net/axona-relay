@@ -102,7 +102,8 @@ export function countRebindsInHold(linkRows, holdFrom, holdTo) {
  * EVERY ANSWER NEEDS ALL SIX. A dump that cannot be read, has no peer list or no role list, or names another node id
  * than the roster's (the process was restarted) makes the answer UNKNOWN, and unknown is thrown, never returned as
  * "no root" or "separated". An error names the slot and never an id.
- *   roots()        -> [{ id, side, name }]: the members whose dump holds a ROOT role of this topic.
+ *   roots()        -> [{ id, side, name, epoch }]: the members whose dump holds a ROOT role of this topic. `epoch` is the
+ *                     role row's own, an integer, or it is ABSENT: an epoch nobody read is not written as 0.
  *   separated()    -> true only when NO member lists a member of the other side as a peer (one-sided counts as an edge).
  *   edgeRestored() -> true when some A-B pair is listed by BOTH of its ends.
  *   counts()       -> what the last read counted: { read, roots, crossListings, mutualCrossEdges }.
@@ -123,14 +124,14 @@ export function makeCensus({ roster, topicPrefix, dump }) {
       if (d.nodeId !== m.id) throw new Error(`census unknown: ${m.name} is not the roster's node (restarted, or another process answered)`);
       if (!Array.isArray(d.peers)) throw new Error(`census unknown: ${m.name} gave no peer list`);
       if (!Array.isArray(d.roles)) throw new Error(`census unknown: ${m.name} gave no role list`);
-      const isRoot = d.roles.some((ro) => String(ro?.topic ?? '').toLowerCase().startsWith(topic) && (ro.isRoot === true || String(ro.nature ?? '').toLowerCase().startsWith('root')));
+      const rootRow = d.roles.find((ro) => String(ro?.topic ?? '').toLowerCase().startsWith(topic) && (ro.isRoot === true || String(ro.nature ?? '').toLowerCase().startsWith('root'))) ?? null, isRoot = rootRow !== null;
       const cross = new Set(d.peers.map((p) => p?.nodeId).filter((id) => sideOf.has(id) && sideOf.get(id) !== m.side));
-      seen.push({ m, isRoot, cross });
+      seen.push({ m, isRoot, cross, epoch: Number.isInteger(rootRow?.epoch) && rootRow.epoch >= 0 ? rootRow.epoch : undefined });
     }
     const lists = (a, b) => seen.find((s) => s.m.id === a)?.cross.has(b) === true;
     let crossListings = 0, mutualCrossEdges = 0;
     for (const s of seen) { crossListings += s.cross.size; if (s.m.side === 'A') for (const b of s.cross) if (lists(b, s.m.id)) mutualCrossEdges++; }
-    const roots = seen.filter((s) => s.isRoot).map((s) => ({ id: s.m.id, side: s.m.side, name: s.m.name }));
+    const roots = seen.filter((s) => s.isRoot).map((s) => ({ id: s.m.id, side: s.m.side, name: s.m.name, ...(s.epoch !== undefined ? { epoch: s.epoch } : {}) }));
     last = { read: seen.length, roots: roots.length, crossListings, mutualCrossEdges };
     return { roots, crossListings, mutualCrossEdges };
   };

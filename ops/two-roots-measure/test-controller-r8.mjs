@@ -1,7 +1,7 @@
 // two-roots-measure / test-controller-r8.mjs
 // Aster's return on revision 7 with the evidence reader and the write drivers (2cb5cf19). Every check was RED against
 // bfd869f before the controller changed.
-import { world, PRE, ROSTER } from './test-world.mjs';
+import { world, PRE, ROSTER, A_ID, B_ID } from './test-world.mjs';
 import { runSheet, runOne, RUN0, SHEET0, baselineDigest } from './controller.mjs';
 import { makeWriters } from './write-drivers.mjs';
 
@@ -62,6 +62,24 @@ console.log('test-controller-r8: the cases returned on revision 7 with its drive
   // what must still clear: a delayed frame released and taken, and a clean discard beside the pair
   const delayed = await real((e) => { const p = pass(e, 'b1-1'), o = outc(e, 'b1-1'); e.faultRows.push({ ...p, action: 'delay', at: p.at - 3 }); p.action = 'release'; p.delayMs = 3; e.faultRows.sort((a, b) => a.at - b.at); });
   check('B3 [A] A TRUE LIFECYCLE STILL CLEARS: a frame delayed, released and reported taken counts as the frame of its direction', delayed.out.clearance.ok === true && delayed.r.twoWayWindow.lifecycleProblems === 0 && delayed.r.twoWayWindow.queueProblems === 0, J([delayed.out.clearance, delayed.r.twoWayWindow]));
+}
+{ // C: the expected root is computed here, before the release, by the kernel's order (Aster 1f121db7)
+  const run = async (o = {}, mut = null) => { const x = world(o); if (mut) mut(x); const out = await runSheet({ runs: [{ ...RUN0 }], ...SHEET0, approval: APPROVAL }, x.d, { now: x.now, mono: x.now, sleep: x.sleep, pre: PRE }); return { out, r: out.runs[0], x }; };
+  const shut = (y) => y.out.clearance.ok === false && y.r.expectedRootOk === false && y.r.gate.missing.some((m) => m.includes('expected one'));
+  const ok = await run();
+  check('C1 [A] THE SURVIVOR IS THE ONE THE KERNEL\'S ORDER NAMES: under the cut A holds epoch 1 and B epoch 2. Before the release the controller predicts B, by epoch, from versioned claims; B remains; the run clears. The region-roles setting was asked once, and the expected-root driver of earlier revisions is not asked at all',
+    ok.out.clearance.ok === true && ok.r.expectedRootOk === true && ok.r.prediction.proven === true && ok.r.prediction.rule === 'epoch' && ok.r.prediction.versioned === true && ok.r.prediction.winner === B_ID.slice(0, 10) && ok.r.claimChanged === false && ok.x.w.log.filter((c) => c === 'regionRoles').length === 1 && !ok.x.w.log.includes('expectedRoot'), J([ok.out.clearance, ok.r.prediction, ok.r.claimChanged]));
+  const E = (a, b) => ({ [A_ID]: a, [B_ID]: b });
+  const aHigher = await run({ epochs: E(3, 2) });                         // the kernel's order names A, B remains: the driver of old would have said B
+  const noEpoch = await run({ noEpoch: true }), oneMissing = await run({ epochs: E(undefined, 2) }), unversioned = await run({ epochs: E(0, 0) }), oneZero = await run({ epochs: E(0, 2) });
+  const noTopic = await run({ noFullTopic: true }), noSetting = await run({ regionRoles: undefined }), noDriver = await run({}, (x) => { delete x.d.regionRoles; });
+  check('C2 [A] SHUT, EACH ALONE: A holds the higher epoch and B remains (the old driver\'s own word, B, is not asked); no epoch on either claim; no epoch on one; both claims at epoch 0 and one at epoch 0 (the distance fallback names a root, and it is not the versioned merge this trial is of); no full topic id; no region-roles setting; no driver for it. Each report says why',
+    [aHigher, noEpoch, oneMissing, unversioned, oneZero, noTopic, noSetting, noDriver].every(shut) && aHigher.r.prediction.winner === A_ID.slice(0, 10) && noEpoch.r.prediction.why.includes('epoch') && oneMissing.r.prediction.why.includes('epoch') && unversioned.r.prediction.proven === true && unversioned.r.prediction.versioned === false && oneZero.r.prediction.versioned === false && noTopic.r.prediction.why.includes('topic') && noSetting.r.prediction.why.includes('region-roles') && noDriver.r.prediction.why.includes('region-roles'),
+    J([aHigher, noEpoch, oneMissing, unversioned, oneZero, noTopic, noSetting, noDriver].map((y) => [y.out.clearance.ok, y.r.expectedRootOk, y.r.prediction.proven, y.r.prediction.versioned, y.r.prediction.why])));
+  // frozen before the release: what the relays say afterwards does not move the prediction, and a moved claim is flagged apart
+  const moved = await run({}, (x) => { const rel = x.d.linkRelease; x.d.linkRelease = async (...a) => { const r = await rel(...a); x.w.epochs = E(9, 5); x.w.regionRoles = true; return r; }; });
+  check('C3 [A] THE PREDICTION IS MADE ONCE, BEFORE THE RELEASE: after the release A reads epoch 9 and B epoch 5, and the region-roles setting reads on. The prediction is still B by epoch from (1, 2), the setting was asked once, B remains and the item holds; the report flags, apart, that the survivor\'s claim is not the one that was frozen',
+    moved.r.expectedRootOk === true && moved.r.prediction.winner === B_ID.slice(0, 10) && J(moved.r.prediction.epochs.map((c) => c.epoch)) === J([1, 2]) && moved.r.claimChanged === true && moved.x.w.log.filter((c) => c === 'regionRoles').length === 1, J([moved.r.expectedRootOk, moved.r.prediction, moved.r.claimChanged]));
 }
 console.log(`\ntest-controller-r8: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

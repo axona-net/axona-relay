@@ -82,7 +82,7 @@ const d = {
     for (const r of roster) r.side = A.some((p) => p.hex === r.id) ? 'A' : 'B';
     const tHex = T.toString(16).padStart(66, '0');
     S = { desc, T, A, B, prefix: tHex.slice(0, 12), role: (p) => p.am.axonRoles.get(T) }; n0 = sw.rows().length;
-    return { prefix: S.prefix };
+    return { prefix: S.prefix, full: tHex };
   },
   setControl: async (c) => { writeFileSync(control, JSON.stringify({ seed: 1, peers: raw.map((p) => p.hex), types: null, dropPct: 0, delayMs: 0, ...c })); mt += 2; utimesSync(control, mt, mt); sw.refresh(); },
   // acknowledged because this process removed the file and made the switch read that it is gone
@@ -95,7 +95,8 @@ const d = {
     await wait(200); await S.B[2].peer.pub(S.desc, { key: `${run.id}:B1` }, { signWith: author }); await wait(300);
     return { keys: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`, `${run.id}:B1`], bySide: { A: [`${run.id}:A1`, `${run.id}:A2`, `${run.id}:A3`], B: [`${run.id}:B1`] } };
   },
-  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => ({ id: p.hex, side: S.A.includes(p) ? 'A' : 'B' })),
+  roots: async () => raw.filter((p) => S.role(p)?.isRoot).map((p) => ({ id: p.hex, side: S.A.includes(p) ? 'A' : 'B', epoch: S.role(p).epoch })),
+  regionRoles: async () => !!raw[0].am._regionRoles,                // the kernel's own setting, read from a peer of the sim
   // the sim restores the one link itself: ASSISTED. The release is acknowledged because this process made it.
   linkRelease: async () => { if (S && !S.A[0].node.synaptome.has(S.B[0].big)) await link(S.A[0], S.B[0]); return { acknowledged: true, assisted: true }; },
   edgeRestored: async () => S.A[0].node.synaptome.has(S.B[0].big) && S.B[0].node.synaptome.has(S.A[0].big),

@@ -19,7 +19,7 @@ export function world(o = {}) {
   const w = { t: 0, log: [], frameOn: false, linkCut: false, stoppedAt: null, firstSole: false, sawChange: false, releasedAt: null,
     stopAtCall: null, stopIn: null, throwAt: null, breakAt: null, splits: true, sides: ['A', 'B'], ids: [A_ID, B_ID], edgeAfterMs: 4000, healAfterMs: 3000, flapAtMs: null, assisted: false,
     ackRelease: true, releaseThrows: false, clearThrows: false, finalReleaseNack: false, evidenceComplete: true, rows: true, roundsDiffer: false, reconcileOk: true,
-    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, cutNack: false, controlLostAt: null, rowRunId: 'r'.repeat(24), noCorrMap: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, soleFlip: false, costMs: {}, ...o };
+    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, cutNack: false, controlLostAt: null, rowRunId: 'r'.repeat(24), noCorrMap: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, epochs: null, regionRoles: false, noEpoch: false, noFullTopic: false, soleFlip: false, costMs: {}, ...o };
   let calls = 0, soleReads = 0;
   // every driver call: counted, logged, may cost time (costMs[name]), may throw, may be where a stop first becomes visible (stopIn)
   const call = (name) => { calls++; w.log.push(name); if (w.costMs[name]) w.t += w.costMs[name]; if (w.stopIn === name) w.stopNow = true; if (w.throwAt === name) throw new Error(`${name} failed`); };
@@ -27,6 +27,8 @@ export function world(o = {}) {
   const T = () => (w.real ? performance.now() : w.t);
   const now = T; const sleep = w.real ? (ms) => new Promise((r) => setTimeout(r, ms)) : async (ms) => { w.t += ms; };
   const split = () => [{ id: w.ids[0], side: w.sides[0] }, { id: w.ids[1], side: w.sides[1] }];
+  // each root's claim epoch. By default B, the expected survivor, holds the higher one; a world told to expect another root gives A the higher
+  const epochOf = (id) => (w.epochs ? w.epochs[id] : id === B_ID ? 2 : id === A_ID ? (w.expectedRoot === B_ID ? 1 : 3) : 1);
   const rootsVal = () => {
     if (!(w.linkCutEver && w.wrote && w.splits)) return [{ id: B_ID, side: 'B' }];
     if (w.releasedAt === null) return split();
@@ -41,7 +43,8 @@ export function world(o = {}) {
   const C = 'c1c1c1c1', C2 = 'c2c2c2c2', F = C + 'af'.repeat(12), F2 = C2 + 'af'.repeat(12);
   const d = {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
-    topic: async () => { call('topic'); return { prefix: TOPIC }; },
+    topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TOPIC } : { prefix: TOPIC, full: TOPIC + '0'.repeat(54) }; },
+    regionRoles: async () => { call('regionRoles'); return w.regionRoles; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
     preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Number.isInteger(run?.preload) ? run.preload : Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },
@@ -50,7 +53,7 @@ export function world(o = {}) {
     separated: async () => { call('separated'); return !(w.breakAt !== null && T() - w.cutAt >= w.breakAt); },
     writeEachSide: async () => { call('writeEachSide'); w.wrote = true; return w.noWrites ? { keys: [], bySide: { A: [], B: [] } } : { keys: ['r:A', 'r:B'], bySide: { A: ['r:A'], B: ['r:B'] } }; },
     seatEachSide: async () => { call('seatEachSide'); w.wrote = true; return {}; },
-    roots: async () => { call('roots'); const r = rootsVal(); if (w.firstSole && (r.length !== 1 || r[0].id !== w.firstSoleId)) w.sawChange = true; if (r.length === 1 && w.releasedAt !== null && !w.firstSole) { w.firstSole = true; w.firstSoleId = r[0].id; } return r; },
+    roots: async () => { call('roots'); const r = rootsVal(); if (w.firstSole && (r.length !== 1 || r[0].id !== w.firstSoleId)) w.sawChange = true; if (r.length === 1 && w.releasedAt !== null && !w.firstSole) { w.firstSole = true; w.firstSoleId = r[0].id; } return w.noEpoch ? r : r.map((x) => ({ ...x, epoch: epochOf(x.id) })); },
     linkRelease: async (run) => { w.log.push('linkRelease'); if (w.releaseThrows) throw new Error('control file not writable'); if (!w.ackRelease || (run === null && w.finalReleaseNack)) return { acknowledged: false, problem: 'b2-2 did not acknowledge' }; w.linkCut = false; if (w.releasedAt === null) w.releasedAt = T(); return w.assisted === undefined ? { acknowledged: true } : { acknowledged: true, assisted: w.assisted }; },
     edgeRestored: async () => { call('edgeRestored'); return w.releasedAt !== null && T() - w.releasedAt >= w.edgeAfterMs; },
     expectedRoot: async () => { call('expectedRoot'); return w.expectedRoot; },
