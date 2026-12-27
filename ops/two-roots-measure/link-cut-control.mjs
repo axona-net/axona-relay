@@ -33,9 +33,10 @@ import { readFileSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { installLinkCut } from './link-cut.mjs';
 
-export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250, onControl = null } = {}) {
+export function createLinkCutControl({ controlPath = process.env.TWO_ROOTS_LINK_CONTROL || null, logPath = process.env.TWO_ROOTS_LINK_LOG || null, now = () => Date.now(), pollMs = 250, onControl = null, runId = process.env.TWO_ROOTS_RUN_ID || null, slot = process.env.TWO_ROOTS_SLOT || null } = {}) {
   const st = { want: new Set(), mtime: -2, pairs: [], rows: [], timer: null };
-  const row = (r) => { const o = { at: now(), ...r }; st.rows.push(o); if (st.rows.length > 5000) st.rows.shift(); if (logPath) { try { appendFileSync(logPath, JSON.stringify(o) + '\n'); } catch { /* evidence only */ } } };
+  // a row names its run and its relay's slot when the process was started with them (run-files.mjs readEvidence binds on both)
+  const row = (r) => { const o = { at: now(), ...(runId ? { runId } : {}), ...(slot ? { relay: slot } : {}), ...r }; st.rows.push(o); if (st.rows.length > 5000) st.rows.shift(); if (logPath) { try { appendFileSync(logPath, JSON.stringify(o) + '\n'); } catch { /* evidence only */ } } };
   const short = (h) => String(h).slice(0, 10);
   function readControl() {
     let m = -1, want = new Set();

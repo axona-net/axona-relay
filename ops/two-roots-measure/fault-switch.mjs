@@ -207,13 +207,15 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
  * the original is always called, and a failure to write is swallowed.
  */
 export const OBSERVED = /^(merge-|root-transition$|root-verify-demote$|split-union-pull$)/;
-export function installObservationLog(ManagerClass, { path, now = () => Date.now(), sink = null } = {}) {
+// Each row names its RUN and its relay's SLOT when the process was started with them: a row left in the file by an earlier
+// run is then told apart by what it says of itself, and a reader never has to lend a row an identity.
+export function installObservationLog(ManagerClass, { path, now = () => Date.now(), sink = null, runId = process.env.TWO_ROOTS_RUN_ID || null, slot = process.env.TWO_ROOTS_SLOT || null } = {}) {
   const P = ManagerClass.prototype;
   if (P.__twoRootsObsLog || typeof P._log !== 'function') return () => {};
   const orig = P._log;
   P._log = function (level, event, ctx) {
     if (OBSERVED.test(String(event))) {
-      const row = { obsAt: now(), ev: String(event), ctx };
+      const row = { obsAt: now(), ev: String(event), ctx, ...(runId ? { runId } : {}), ...(slot ? { relay: slot } : {}) };
       try { if (sink) sink(row); if (path) appendFileSync(path, JSON.stringify(row) + '\n'); } catch { /* evidence only */ }
     }
     return orig.call(this, level, event, ctx);

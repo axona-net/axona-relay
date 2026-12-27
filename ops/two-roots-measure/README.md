@@ -591,3 +591,29 @@ the full round ids of a topic from the six fault logs.
 
 Mutants: 8 of the revision 7 rules, all caught on the first pass.
 - `test-controller-r7.mjs` 5, `test-run-files.mjs` 8. All suites: 19, 167 checks.
+
+## The evidence reader (`run-files.mjs` `readEvidence`)
+
+What reads the six relays' files into the controller's `evidence()`. Run sheet v0.10 named it as not built.
+
+`readEvidence(L, io, { runId, topicPrefix, from, to })` reads the manifest and, per slot, the observation log, the frame log
+and the link log. It returns `{ rows, faultRows, linkRows, fullRounds, sources, complete, problems }`.
+
+- WHO a row is from is the FILE it was read out of. `relay` is the file's slot. A row that names another slot is not read.
+- WHICH RUN a row is of is what the row says of itself. The reader lends no row a run id. A row that names no run, or
+  another run, is not read. For that the writers changed: observation rows and link rows now carry `runId` and `relay`
+  when the process was started with `TWO_ROOTS_RUN_ID` and `TWO_ROOTS_SLOT` (frame rows already did).
+- `sources[slot]` is `obs` only when that slot's observation log gave a row of this run. Else `none`, and a problem.
+- `fullRounds` comes from the frame rows that were read, of this topic. One malformed id and the list is returned empty.
+- A missing file, a line that does not parse, a row that is not a row, a manifest that is missing, of another run, or of
+  other slots: each is a named problem. `complete` is true only with none.
+
+NOT covered: the relay's own text log is not read, so a relay with no observation rows has no fall-back source here
+(`testnet-drivers.mjs` `readRunRows` has one, at whole seconds, and the controller's 250 ms slack refuses it anyway). The
+frame rows in `test-evidence-reader.mjs` are written in the documented shape; the observation and link rows there come
+from the real writers. The reader has been run on no file a relay wrote.
+
+`test-evidence-reader.mjs`: 10 checks. 22 mutants of the reader and the two writers: 21 caught. The survivor spreads the
+row over the slot (`{ relay: slot, ...r }`); the guard before it has already refused any row naming another slot, so
+no input tells the two apart. One mutant first scored as surviving had a syntax error and never ran: the scoring now
+counts a suite that prints no result line as broken, not as green.

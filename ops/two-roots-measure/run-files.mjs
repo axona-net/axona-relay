@@ -125,3 +125,55 @@ export function readFullRounds(L, io, { topicPrefix }) {
     for (const line of text.split('\n')) { if (!line.trim()) continue; let r; try { r = JSON.parse(line); } catch { problems.push(`${s}: a fault-log line does not parse`); continue; } if (typeof r.corrFull === 'string' && r.corrFull && String(r.topic || '').startsWith(String(topicPrefix).slice(0, 12))) out.add(r.corrFull); } }
   return { fullRounds: [...out], problems };
 }
+
+/**
+ * THE EVIDENCE OF ONE RUN, read from the run's own files: the manifest and, for each of the six slots, the observation log,
+ * the frame switch's log and the link log. Returns what controller.mjs takes as `evidence()`:
+ *   { rows, faultRows, linkRows, fullRounds, sources, complete, problems }
+ *
+ * WHO A ROW IS FROM is the FILE it was read out of: `relay` is the slot of the file, never a field of the row. A row that
+ * names another slot is not read and is a named problem. WHICH RUN A ROW IS OF is what the row says of itself: this reader
+ * does not lend a row a run id. A row that names no run, or another run, is not read and is a named problem.
+ * `sources[slot]` is 'obs' only when that slot's observation log gave at least one row of this run; else 'none', a problem.
+ * `fullRounds` holds the full round ids of the rows that were read, of this topic. One malformed entry and the list is
+ * returned EMPTY with a problem: a list that is partly wrong is not a list.
+ * A file that is missing, a line that does not parse, a manifest of another run or of other slots: each a named problem.
+ * `complete` is true only with no problem at all. from/to (epoch ms, inclusive) bound the rows when given.
+ */
+export function readEvidence(L, io, { runId, topicPrefix, from = -Infinity, to = Infinity }) {
+  const problems = [], rows = [], faultRows = [], linkRows = [], sources = {}, fulls = new Set(), topic = String(topicPrefix ?? '').slice(0, 12);
+  if (typeof runId !== 'string' || !runId) return { rows, faultRows, linkRows, fullRounds: [], sources, complete: false, problems: ['no run id given: rows cannot be bound to a run'] };
+  const man = readJson(io, L.manifest);
+  if (!man) problems.push('the manifest is missing or does not parse');
+  else { if (man.runId !== runId) problems.push('the manifest is of another run'); const names = Object.keys(man.slots || {}); if (names.length !== L.slots.length || names.some((n) => !L.slots.includes(n))) problems.push('the manifest does not name the layout\'s slots'); }
+  const inRun = (t) => Number.isFinite(t) && t >= from && t <= to;
+  // one file into parsed lines; every way a line is refused is counted under its own word, and reported once per file
+  const lines = (slot, path, what, keep) => {
+    let text; try { text = io.read(path); } catch { problems.push(`${slot}: ${what} not readable`); return; }
+    const n = { parse: 0, shape: 0, noRun: 0, otherRun: 0, otherSlot: 0 };
+    for (const line of String(text).split('\n')) { if (!line.trim()) continue; let r; try { r = JSON.parse(line); } catch { n.parse++; continue; }
+      if (!r || typeof r !== 'object' || Array.isArray(r)) { n.shape++; continue; }
+      if (typeof r.runId !== 'string' || !r.runId) { n.noRun++; continue; }
+      if (r.runId !== runId) { n.otherRun++; continue; }
+      if ('relay' in r && r.relay !== slot) { n.otherSlot++; continue; }
+      if (!keep(r)) n.shape++; }
+    if (n.parse) problems.push(`${slot}: ${n.parse} line(s) of the ${what} did not parse`);
+    if (n.shape) problems.push(`${slot}: ${n.shape} row(s) of the ${what} are not rows of that log`);
+    if (n.noRun) problems.push(`${slot}: ${n.noRun} row(s) of the ${what} name no run`);
+    if (n.otherRun) problems.push(`${slot}: ${n.otherRun} row(s) of the ${what} are of another run`);
+    if (n.otherSlot) problems.push(`${slot}: ${n.otherSlot} row(s) of the ${what} name another slot than the file's`);
+  };
+  for (const slot of L.slots) {
+    let obsRows = 0;
+    lines(slot, L.obsLog(slot), 'observation log', (r) => { if (!Number.isFinite(r.obsAt) || typeof r.ev !== 'string') return false; if (inRun(r.obsAt)) { rows.push({ t: r.obsAt, ev: r.ev.replace(/^pubsub:/, ''), ctx: r.ctx ?? {}, relay: slot, runId: r.runId, obs: true }); obsRows++; } return true; });
+    sources[slot] = obsRows ? 'obs' : 'none';
+    if (!obsRows) problems.push(`${slot}: no observation rows of this run`);
+    lines(slot, L.faultLog(slot), 'frame log', (r) => { if (!Number.isFinite(r.at) || typeof r.action !== 'string') return false; if (inRun(r.at)) { faultRows.push({ ...r, relay: slot }); if (typeof r.corrFull === 'string' && r.corrFull && String(r.topic || '').startsWith(topic)) fulls.add(r.corrFull); } return true; });
+    lines(slot, L.linkLog(slot), 'link log', (r) => { if (!Number.isFinite(r.at)) return false; if (inRun(r.at)) linkRows.push({ ...r, relay: slot }); return true; });
+  }
+  let fullRounds = [...fulls];
+  const bad = fullRounds.filter((c) => !/^[0-9a-f]{32}(-[0-9a-z]{1,11})?$/.test(c)).length;
+  if (bad) { problems.push(`${bad} full round id(s) are malformed: none of the list is used`); fullRounds = []; }
+  rows.sort((a, b) => a.t - b.t); faultRows.sort((a, b) => a.at - b.at); linkRows.sort((a, b) => a.at - b.at);
+  return { rows, faultRows, linkRows, fullRounds, sources, complete: problems.length === 0, problems };
+}
