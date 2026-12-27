@@ -6,7 +6,9 @@ export const A_ID = 'a1'.repeat(33), B_ID = 'b2'.repeat(33);           // the ro
 // The six relays of a run, three a side. A_ID and B_ID are two of them.
 export const ROSTER = [['b1-1', A_ID, 'A'], ['b1-2', 'a3'.repeat(33), 'A'], ['b1-3', 'a5'.repeat(33), 'A'], ['b2-1', B_ID, 'B'], ['b2-2', 'b4'.repeat(33), 'B'], ['b2-3', 'b6'.repeat(33), 'B']].map(([name, id, side]) => ({ name, id, side }));
 // What a reconciliation says of the reader when all is as the run states.
-export const GOOD_READER = { readerRank: 7, readerServes: false, readerSameRegion: true, readerFullMesh: true, replayMs: 1_200, winnerAtJoin: 'b2'.repeat(33), winnerAtExit: 'b2'.repeat(33), winnerSteady: true, fullIds: true, roleEvidence: true };
+// The reader's own full id: every hex digit the complement of the world's topic (prefix and 54 zeros), so it is the farthest of any seven.
+export const READER_ID = [...(TOPIC + '0'.repeat(54))].map((c) => (15 - parseInt(c, 16)).toString(16)).join('');
+export const GOOD_READER = { readerId: READER_ID, readerRank: 7, readerServes: false, readerSameRegion: true, readerFullMesh: true, replayMs: 1_200, winnerAtJoin: 'b2'.repeat(33), winnerAtExit: 'b2'.repeat(33), winnerSteady: true, fullIds: true, roleEvidence: true };
 export const READER = { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 };
 // A clean preflight result for the sheet cases.
 export const PRE = { ok: true, problems: [], runId: 'r'.repeat(24), build: 'abc', roster: ROSTER };

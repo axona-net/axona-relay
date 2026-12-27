@@ -906,3 +906,13 @@ say complete. Anything else, a census that throws as unknown included, ends the 
 slot, and nothing is written, preloaded or cut. Real mode refuses a sheet with no such driver. Red first:
 `test-controller-r12.mjs` against `282fb96`, where a mesh of 7 pairs of 9 converged and cleared. 12 mutants: 11 caught,
 and one of mine that only asks a second time and changes no outcome.
+
+### R30: the reader's rank is computed
+
+In a gated run the controller no longer takes the reader's rank on the reader's word. The reconciliation reports the
+reader's own full id (`readerId`, from the reader's `describe().id`). The controller orders seven distinct 66-hex ids,
+the six of the frozen roster and the reader's, by unsigned XOR distance to the frozen full topic. Rank 1 is the nearest.
+The computed rank must be the run's and must be what the reader reports. No id, a short one, or a relay's own id gives no
+rank and shuts the reader item. Red first: `test-controller-r13.mjs` against `f03e3af`, where a reader one bit from the
+topic that said "rank 7" cleared. 10 mutants, all caught after one case was added. NOT built: serving, region and mesh
+read from the reader's own dump and checked against seven role dumps.

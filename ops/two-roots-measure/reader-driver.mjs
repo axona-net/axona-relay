@@ -59,7 +59,7 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
     if (!Array.isArray(expected) || expected.length === 0) throw new Error('reconcile: nothing is expected, so nothing can be reconciled');
     if (typeof tok?.live !== 'function' || tok.live() !== true) return { joined: false, stoppedEarly: true };
     const d = (await reader.describe()) ?? {};
-    const facts = { readerRank: Number.isInteger(d.rank) ? d.rank : null, readerServes: bool(d.serves), readerSameRegion: bool(d.sameRegion), readerFullMesh: bool(d.fullMesh) };
+    const facts = { readerId: typeof d.id === 'string' && /^[0-9a-f]{66}$/i.test(d.id) ? d.id.toLowerCase() : null, readerRank: Number.isInteger(d.rank) ? d.rank : null, readerServes: bool(d.serves), readerSameRegion: bool(d.sameRegion), readerFullMesh: bool(d.fullMesh) };
     if (tok.live() !== true) return { joined: false, stoppedEarly: true, ...facts };
     const survivor = typeof known?.survivor === 'string' && known.survivor ? known.survivor : null;
 

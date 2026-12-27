@@ -511,6 +511,24 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // R9: the run states its reader, and the gate needs THAT reader. Nothing stated is nothing shown.
     const want = run.reader, got = rep.reconcile;
     rep.readerAsStated = !!want && !!got && Number.isInteger(want.rank) && got.readerRank === want.rank && typeof want.serves === 'boolean' && got.readerServes === want.serves && want.sameRegion === true && got.readerSameRegion === true && want.fullMesh === true && got.readerFullMesh === true;
+    // R30 (Orion 7746a08b, Aster f2f17427). THE READER'S RANK IS COMPUTED HERE, not taken on the reader's word: seven distinct
+    // full ids, the six of the frozen roster and the reader's own, ordered by unsigned XOR distance to the frozen full topic.
+    // Rank 1 is the nearest. A gated run needs the computed rank to be the run's AND to be what the reader reports.
+    if (run.gate === true && got) {
+      const FULLID = /^[0-9a-f]{66}$/, rid = typeof got.readerId === 'string' ? got.readerId.toLowerCase() : null, six = Array.isArray(roster) ? roster.map((x) => String(x.id).toLowerCase()) : [];
+      let why = null; rep.readerRankComputed = null;
+      if (typeof topic.full !== 'string') why = 'no full topic id to measure the reader against';
+      else if (six.length !== 6 || !six.every((x) => FULLID.test(x)) || new Set(six).size !== 6) why = 'the roster does not hold six distinct full ids';
+      else if (rid === null || !FULLID.test(rid)) why = 'the reader reported no full 66-hex id of its own';
+      else if (six.includes(rid)) why = 'the reader reported the id of one of the six relays';
+      else {
+        const t = BigInt('0x' + topic.full), dist = (h) => BigInt('0x' + h) ^ t, mine = dist(rid);
+        rep.readerRankComputed = 1 + six.filter((x) => dist(x) < mine).length;
+        if (rep.readerRankComputed !== want?.rank) why = `the reader's rank is computed ${rep.readerRankComputed} of 7, the run states ${want?.rank ?? 'none'}`;
+        else if (got.readerRank !== rep.readerRankComputed) why = `the reader reports ${got.readerRank ?? 'no rank'} and its rank is computed ${rep.readerRankComputed} of 7`;
+      }
+      if (why !== null) { rep.readerRankProblem = why; rep.readerAsStated = false; }
+    }
     rep.replayInLimit = !!want && !!got && Number.isFinite(want.replayBudgetMs) && Number.isFinite(got.replayMs) && got.replayMs >= 0 && got.replayMs <= want.replayBudgetMs;
     rep.winnerHeld = !!got && isId(rep.soleRoot) && got.winnerAtJoin === rep.soleRoot && got.winnerAtExit === rep.soleRoot && got.winnerSteady === true;   // steady: at EVERY sample, not only the two ends
     // R4: separation for the WHOLE cut, asked after the release was acknowledged. No answer is a bad answer, and so is no count.
