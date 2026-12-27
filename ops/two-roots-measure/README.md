@@ -941,3 +941,17 @@ the manifest and the preflight's challenge on six real relays; a record of contr
 The bare first-connection capture, all of it: 166 of 12,600 never opened, 1 in 76 (84 of 7,200 before 08:20Z, 82 of
 5,400 from 10:36Z to 10:48Z; the two do not differ by more than chance allows, z 1.71). Three of the eight full suite
 runs since 06:38Z lost a real-WebRTC suite to it.
+
+### The bare capture bound to loopback (11:25Z to 11:32Z, 2026-12-27)
+
+`bare-connect-run.mjs ... loopback` binds both peer connections to 127.0.0.1 through the library's `bindAddress`. Each
+end then gathers one `host/udp/loopback` candidate and no interface of the machine carries the check.
+
+5,400 attempts, 3 s window, fresh process per attempt: **0 never opened.** Unbound, on the LAN-address candidate, the
+same runner on the same morning: 166 of 12,600, 1 in 76. At that rate zero in 5,400 has a chance of about 1 in 10 to the
+31st. Open times are the same: 10.7 to 71.9 ms, median 13.9. Load 6.6 to 13.9.
+
+So the no-open belongs to a check that travels from this Mac's LAN address to itself. The library alone, on loopback,
+does not show it. NOT shown: whether a wired interface, another machine or Linux does the same; whether the library
+mishandles a check to its own interface address or the Mac's network stack drops it; what a relay does, which holds many
+connections. `node-datachannel` here is 0.33.6.

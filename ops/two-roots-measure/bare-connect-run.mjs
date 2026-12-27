@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // two-roots-measure / bare-connect-run.mjs
 // THE BARE RUNNER of the cold-connection capture: the same attempt with NO KERNEL. RUN BY HAND, never by the suite.
-//   node bare-connect-run.mjs <relay checkout> <out.jsonl> <attempts> [windowMs]
+//   node bare-connect-run.mjs <relay checkout> <out.jsonl> <attempts> [windowMs] [loopback]
+// With the word `loopback` both connections are bound to 127.0.0.1 (the library's bindAddress), so each end's one
+// candidate is a loopback candidate and no interface of the machine carries the check.
 // Each attempt is a FRESH node process: two RTCPeerConnection objects of node-datachannel's polyfill (resolved from the
 // relay checkout, as cold-connect-run.mjs resolves it), iceServers [], end a makes a data channel and an offer, end b
 // answers, every local candidate is handed to the other end in a microtask as it is gathered, and one that arrives
@@ -35,11 +37,11 @@ export function candidateShape(line) {
 
 const args = process.argv.slice(2);
 if (args[0] === '--child') {
-  const [, R, win] = args, windowMs = Number(win);
+  const [, R, win, bind] = args, windowMs = Number(win), cfg = bind === 'loopback' ? { iceServers: [], bindAddress: '127.0.0.1' } : { iceServers: [] };
   const ndc = await import(createRequire(join(R, 'package.json')).resolve('node-datachannel/polyfill'));
   const P = {};
   const mk = (name, other) => {
-    const pc = new ndc.RTCPeerConnection({ iceServers: [] });
+    const pc = new ndc.RTCPeerConnection({ ...cfg });
     const e = { pc, other, dc: null, got: [], gathered: [], pending: [], added: 0, addErrors: 0, states: [] };
     pc.onicecandidate = (ev) => { const c = ev?.candidate; if (!c || !c.candidate) return; e.gathered.push(candidateShape(c.candidate)); queueMicrotask(() => { void P[other].take(c); }); };
     pc.oniceconnectionstatechange = () => { e.states.push('ice:' + pc.iceConnectionState); };
@@ -70,16 +72,16 @@ if (args[0] === '--child') {
   process.exit(0);
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [R, out, nArg, winArg] = args, n = Number(nArg), windowMs = Number(winArg || 3_000);
-  if (!R || !out || !Number.isInteger(n) || n < 1) { console.error('usage: bare-connect-run.mjs <relay checkout> <out.jsonl> <attempts> [windowMs]'); process.exit(2); }
+  const [R, out, nArg, winArg, bindArg] = args, n = Number(nArg), windowMs = Number(winArg || 3_000), bind = bindArg === 'loopback' ? 'loopback' : 'default';
+  if (!R || !out || !Number.isInteger(n) || n < 1) { console.error('usage: bare-connect-run.mjs <relay checkout> <out.jsonl> <attempts> [windowMs] [loopback]'); process.exit(2); }
   const me = fileURLToPath(import.meta.url);
   const one = (i) => new Promise((resolve) => {
-    const child = spawn(process.execPath, [me, '--child', R, String(windowMs)], { stdio: ['ignore', 'pipe', 'ignore'] }); let buf = '', done = false;
+    const child = spawn(process.execPath, [me, '--child', R, String(windowMs), bind], { stdio: ['ignore', 'pipe', 'ignore'] }); let buf = '', done = false;
     const killer = setTimeout(() => { if (!done) { try { child.kill('SIGKILL'); } catch { /* */ } } }, windowMs + 20_000);
     child.stdout.on('data', (d) => { buf += d; });
     child.on('close', (code) => { done = true; clearTimeout(killer); const line = buf.split('\n').filter((l) => l.startsWith('COLD ')).pop(); let rec;
       try { rec = line ? JSON.parse(line.slice(5)) : { verdict: 'child-gave-nothing', why: `the attempt's process ended (${code}) with no capture` }; } catch { rec = { verdict: 'child-gave-nothing', why: 'the capture line did not parse' }; }
-      const row = { at: new Date().toISOString(), n: i, mode: 'bare', load1: Math.round(loadavg()[0] * 100) / 100, ...rec }; appendFileSync(out, JSON.stringify(row) + '\n'); resolve(rec); });
+      const row = { at: new Date().toISOString(), n: i, mode: bind === 'loopback' ? 'bare-loopback' : 'bare', load1: Math.round(loadavg()[0] * 100) / 100, ...rec }; appendFileSync(out, JSON.stringify(row) + '\n'); resolve(rec); });
   });
   const s = await captureSeries(one, n);
   const opens = s.attempts.filter((r) => r.verdict === 'pass').map((r) => Math.max(r.openMs.a, r.openMs.b)).sort((x, y) => x - y);
