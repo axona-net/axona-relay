@@ -624,6 +624,7 @@ export async function runSheet(sheet, d, { now = () => Date.now(), mono = () => 
     if (sheet.approval && sheet.approval.baseline !== baselineDigest(pre)) p.push('the approval is not of this baseline, build and six slots');
     if (typeof d.controlCheck !== 'function') p.push('no check of the controls during the hold is wired');
     if (typeof d.baselineMesh !== 'function') p.push('no read of the mesh before the cut is wired');
+    if (typeof d.released !== 'function') p.push('no read of the watchdog\'s release latch is wired');
     if (p.length) return refuse(p);
   }
   // R15: from here real mode reads its own constants and a frozen copy of the roster. The caller's sheet and preflight are not read again.

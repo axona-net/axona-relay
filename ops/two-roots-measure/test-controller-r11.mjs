@@ -7,7 +7,7 @@ let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); if (ok) passed++; else failed++; };
 const J = JSON.stringify, APPROVAL = { run: '0', runId: PRE.runId, by: 'David', baseline: baselineDigest(PRE) };
 // `when(x, n)` says whether the latch reads released at the n-th time it is asked
-const real = async (when) => { const x = world({}); let asked = 0; if (when) x.d.released = async () => { asked++; x.w.log.push('released?'); const r = when(x, asked); if (r === 'throw') throw new Error('latch unreadable'); return r; };
+const real = async (when) => { const x = world({}); let asked = 0; if (when === null) delete x.d.released; if (when) x.d.released = async () => { asked++; x.w.log.push('released?'); const r = when(x, asked); if (r === 'throw') throw new Error('latch unreadable'); return r; };
   const out = await runSheet({ runs: [{ ...RUN0 }], ...SHEET0, approval: APPROVAL }, x.d, { now: x.now, mono: x.now, sleep: x.sleep, pre: PRE }); return { out, r: out.runs[0], x, asked }; };
 const after = (x, name) => x.w.log.slice(x.w.log.lastIndexOf('released?') + 1).includes(name);
 console.log('test-controller-r11: a watchdog\'s release closes the measurement');
@@ -16,9 +16,9 @@ console.log('test-controller-r11: a watchdog\'s release closes the measurement')
   const never = await real(() => false), none = await real(null);
   const inHold = await real((x) => (x.w.linkCut && !x.w.wrote ? { why: 'the controller\'s heartbeat has not changed for 90000 ms' } : false));   // released while the cut is held, before anything is written
   const wroteAfter = inHold.x.w.log.includes('writeEachSide');
-  check('A [A] A RELEASE DURING THE CUT ENDS THE RUN AS watchdog-released: with a latch that never reads released the run clears, and the latch was asked many times; with no latch driver it clears as before. A latch that reads released while the cut is held ends the run as watchdog-released with the watchdog\'s reason, its gate shut, and NOTHING is written on either side after it',
-    never.out.clearance.ok === true && never.asked >= 10 && none.out.clearance.ok === true && inHold.r.outcome === 'watchdog-released' && /heartbeat/.test(String(inHold.r.watchdog)) && inHold.out.clearance.ok === false && inHold.r.gate.ok === false && wroteAfter === false,
-    J([never.out.clearance.ok, never.asked, none.out.clearance.ok, inHold.r.outcome, inHold.r.watchdog ?? null, wroteAfter]));
+  check('A [A] A RELEASE DURING THE CUT ENDS THE RUN AS watchdog-released: with a latch that never reads released the run clears, and the latch was asked many times; with no latch driver the sheet is refused (R31). A latch that reads released while the cut is held ends the run as watchdog-released with the watchdog\'s reason, its gate shut, and NOTHING is written on either side after it',
+    never.out.clearance.ok === true && never.asked >= 10 && none.out.ended === 'refused' && inHold.r.outcome === 'watchdog-released' && /heartbeat/.test(String(inHold.r.watchdog)) && inHold.out.clearance.ok === false && inHold.r.gate.ok === false && wroteAfter === false,
+    J([never.out.clearance.ok, never.asked, none.out.ended, inHold.r.outcome, inHold.r.watchdog ?? null, wroteAfter]));
 }
 {
   // released only at the very end: every earlier look says no. The run had converged and every item was open.

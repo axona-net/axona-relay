@@ -111,5 +111,11 @@ console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
     partial.r === null && partial.w.calls.includes('leave') && partial.err.includes('join failed') && partial.e0?.readerLeft === true && both.err.includes('subscribe refused') && both.err.includes('did not leave') && both.e0?.readerLeft === false && bothThrow.err.includes('join failed') && bothThrow.err.includes('did not leave') && bothThrow.e0?.readerLeft === false,
     J([[partial.w.calls, partial.err, partial.e0?.readerLeft], [both.err, both.e0?.readerLeft], [bothThrow.err, bothThrow.e0?.readerLeft]]));
 }
+{ // 11 the reader's own full id, for the controller's rank
+  const ID = 'C3'.repeat(33), base = { rank: 7, serves: false, sameRegion: true, fullMesh: true };
+  const ok = await run({ describe: { ...base, id: ID } }), short = await run({ describe: { ...base, id: ID.slice(0, 64) } }), notHex = await run({ describe: { ...base, id: 'zz' + ID.slice(2) } }), none = await run({ describe: base }), num = await run({ describe: { ...base, id: 7 } });
+  check('11 THE READER REPORTS ITS OWN FULL ID OR NONE: a 66-hex id from the reader\'s own description is reported lower-cased as readerId; a 64-hex id, one that is not hex, a number, and no id at all are each reported as null, never as a shorter or a guessed id',
+    ok.r.readerId === ID.toLowerCase() && [short, notHex, none, num].every((x) => x.r.readerId === null), JSON.stringify([ok.r.readerId, short.r.readerId, notHex.r.readerId, none.r.readerId, num.r.readerId]));
+}
 console.log(`\ntest-reader-driver: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
