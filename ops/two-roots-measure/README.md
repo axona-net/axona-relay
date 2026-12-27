@@ -888,3 +888,12 @@ The same bare capture with a 30 s window (08:04Z to 08:18Z, 1,800 attempts, file
 23 never opened. Every one of the 1,777 passes opened inside 75 ms; none opened between 75 ms and 30 s. A stuck check
 does not recover by waiting, and after 30 s the stuck ends still report `checking`, not `failed`. A first connection on
 this machine either opens at once or needs a new attempt.
+
+### The census on the frozen topic, and the mesh before the cut
+
+`makeCensus({ roster, topic: { prefix, full }, dump })` now takes the controller's ONE frozen topic: a 12-hex prefix and
+the 66-hex full id that begins with it. A role row is of the topic when what it writes of the topic, 12 hex or more, is
+the beginning of the full id. Before, a row matched on 12 hex, and a root of another topic sharing them was counted
+(red first: `test-census.mjs` check 8). `baselineMesh()` answers precondition 10 of the run sheet: every pair across the
+two groups, by slot, listed by both ends, by one, or by neither; complete only at nine of nine. NOT built: the
+controller asking for it at preflight, and what fetches a real relay's dump.

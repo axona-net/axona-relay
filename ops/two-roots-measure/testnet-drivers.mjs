@@ -97,7 +97,7 @@ export function countRebindsInHold(linkRows, holdFrom, holdTo) {
 /**
  * DRIVER 4, makeCensus: the controller's `roots`, `separated` and `edgeRestored`, read from the six relays' own dumps.
  * READ ONLY. dump(name) -> { nodeId, peers: [{ nodeId }], roles: [{ topic, isRoot | nature }] }, and may throw.
- * roster: [{ name, id, side }], the run's one frozen roster.
+ * roster: [{ name, id, side }], the run's one frozen roster. topic: { prefix, full }, the controller's one frozen topic.
  *
  * EVERY ANSWER NEEDS ALL SIX. A dump that cannot be read, has no peer list or no role list, or names another node id
  * than the roster's (the process was restarted) makes the answer UNKNOWN, and unknown is thrown, never returned as
@@ -106,14 +106,21 @@ export function countRebindsInHold(linkRows, holdFrom, holdTo) {
  *                     role row's own, an integer, or it is ABSENT: an epoch nobody read is not written as 0.
  *   separated()    -> true only when NO member lists a member of the other side as a peer (one-sided counts as an edge).
  *   edgeRestored() -> true when some A-B pair is listed by BOTH of its ends.
+ *   baselineMesh() -> the mesh BEFORE the cut: { crossPairs, mutual, missing: [[a, b]], oneSided: [{ pair, notListedBy }],
+ *                     complete }, by slot and never by id. complete only when every A-B pair is listed by both ends.
  *   counts()       -> what the last read counted: { read, roots, crossListings, mutualCrossEdges }.
  * NOT built here: `expectedRoot`. The sheet's item 13 does not say how the expected root is computed.
  */
-export function makeCensus({ roster, topicPrefix, dump }) {
+export function makeCensus({ roster, topic: frozen, topicPrefix, dump }) {
   if (!Array.isArray(roster) || !roster.length || roster.some((r) => typeof r?.name !== 'string' || typeof r?.id !== 'string' || (r.side !== 'A' && r.side !== 'B'))) throw new Error('makeCensus: the roster must name every member\'s slot, id and side');
   if (new Set(roster.map((r) => r.id)).size !== roster.length) throw new Error('makeCensus: two roster members share an id');
-  const topic = String(topicPrefix ?? '').slice(0, 12).toLowerCase();
+  // ONE topic, the controller's frozen one: a 12-hex prefix and the 66-hex full id that begins with it.
+  const topic = String(frozen?.prefix ?? '').toLowerCase(), full = String(frozen?.full ?? '').toLowerCase();
   if (!/^[0-9a-f]{12}$/.test(topic)) throw new Error('makeCensus: the topic prefix must be 12 hex');
+  if (!/^[0-9a-f]{66}$/.test(full) || !full.startsWith(topic)) throw new Error('makeCensus: the full topic id must be 66 hex and begin with its prefix');
+  if (topicPrefix !== undefined && String(topicPrefix).toLowerCase() !== topic) throw new Error('makeCensus: two topic prefixes were handed and they disagree');
+  // a role row is of this topic when what it writes of the topic (12 hex or more) is the beginning of the full id
+  const ofTopic = (t) => { const x = String(t ?? '').toLowerCase(); return x.length >= 12 && full.startsWith(x); };
   const sideOf = new Map(roster.map((r) => [r.id, r.side]));
   let last = null;
   const read = async () => {
@@ -124,7 +131,7 @@ export function makeCensus({ roster, topicPrefix, dump }) {
       if (d.nodeId !== m.id) throw new Error(`census unknown: ${m.name} is not the roster's node (restarted, or another process answered)`);
       if (!Array.isArray(d.peers)) throw new Error(`census unknown: ${m.name} gave no peer list`);
       if (!Array.isArray(d.roles)) throw new Error(`census unknown: ${m.name} gave no role list`);
-      const rootRow = d.roles.find((ro) => String(ro?.topic ?? '').toLowerCase().startsWith(topic) && (ro.isRoot === true || String(ro.nature ?? '').toLowerCase().startsWith('root'))) ?? null, isRoot = rootRow !== null;
+      const rootRow = d.roles.find((ro) => ofTopic(ro?.topic) && (ro.isRoot === true || String(ro.nature ?? '').toLowerCase().startsWith('root'))) ?? null, isRoot = rootRow !== null;
       const cross = new Set(d.peers.map((p) => p?.nodeId).filter((id) => sideOf.has(id) && sideOf.get(id) !== m.side));
       seen.push({ m, isRoot, cross, epoch: Number.isInteger(rootRow?.epoch) && rootRow.epoch >= 0 ? rootRow.epoch : undefined });
     }
@@ -133,12 +140,16 @@ export function makeCensus({ roster, topicPrefix, dump }) {
     for (const s of seen) { crossListings += s.cross.size; if (s.m.side === 'A') for (const b of s.cross) if (lists(b, s.m.id)) mutualCrossEdges++; }
     const roots = seen.filter((s) => s.isRoot).map((s) => ({ id: s.m.id, side: s.m.side, name: s.m.name, ...(s.epoch !== undefined ? { epoch: s.epoch } : {}) }));
     last = { read: seen.length, roots: roots.length, crossListings, mutualCrossEdges };
-    return { roots, crossListings, mutualCrossEdges };
+    // every cross-group pair, by slot: listed by both ends, by one, or by neither
+    const missing = [], oneSided = []; let crossPairs = 0;
+    for (const a of seen) if (a.m.side === 'A') for (const b of seen) if (b.m.side === 'B') { crossPairs++; const ab = a.cross.has(b.m.id), ba = b.cross.has(a.m.id); if (!ab && !ba) missing.push([a.m.name, b.m.name]); else if (!ab || !ba) oneSided.push({ pair: [a.m.name, b.m.name], notListedBy: ab ? b.m.name : a.m.name }); }
+    return { roots, crossListings, mutualCrossEdges, mesh: { crossPairs, mutual: mutualCrossEdges, missing, oneSided, complete: crossPairs > 0 && mutualCrossEdges === crossPairs } };
   };
   return {
     roots: async () => (await read()).roots,
     separated: async () => (await read()).crossListings === 0,
     edgeRestored: async () => (await read()).mutualCrossEdges > 0,
+    baselineMesh: async () => (await read()).mesh,
     counts: () => (last ? { ...last } : null),
   };
 }
