@@ -8,31 +8,38 @@ const J = JSON.stringify, mid = (i) => String(i).padStart(4, '0') + 'e'.repeat(6
 const EXP = Array.from({ length: 30 }, (_, i) => mid(i)), RUN = { reader: { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 } };
 // a world: time moves only by sleep; `deliver` is [[atMs, id], ...] after the subscribe; rootsAt(ms since join) -> ids or throws
 const world = (o = {}) => {
-  const w = { t: 0, calls: [], live: o.live ?? (() => true), subAt: null, sent: 0, left: false, joined: false, ...o };
+  const w = { t: 7_000_000, calls: [], live: o.live ?? (() => true), subAt: null, sent: 0, left: false, joined: false, timers: [], ...o };
+  w.sleep = (ms) => new Promise((res) => { w.timers.push({ at: w.t + Math.max(0, ms), res }); });
+  w.step = () => { if (!w.timers.length) return false; w.timers.sort((a, b) => a.at - b.at); const x = w.timers.shift(); w.t = Math.max(w.t, x.at); pump(); x.res(); return true; };
   const deliver = o.deliver ?? EXP.map((id) => [1200, id]);
   w.tok = { live: () => w.live(w) };
   let on = null;
-  const pump = () => { if (on && w.subAt !== null) for (const [at, id] of deliver.slice(w.sent)) { if (w.t - w.subAt >= at) { on(id); w.sent++; } else break; } };
+  function pump() { if (on && w.subAt !== null && !w.left) for (const [at, id] of deliver.slice(w.sent)) { if (w.t - w.subAt >= at) { on(id); w.sent++; } else break; } }
   w.reader = { describe: async () => { w.calls.push('describe'); return 'describe' in o ? o.describe : { rank: 7, serves: false, sameRegion: true, fullMesh: true }; },
-    join: async () => { w.calls.push('join'); w.joined = true; w.joinAt = w.t; return o.joinOk ?? true; },
+    join: async () => { w.calls.push('join'); w.joined = true; w.joinAt = w.t; if (o.joinThrows) throw new Error('join failed after attaching'); return o.joinOk ?? true; },
     firstLink: async () => { w.calls.push('firstLink'); return 'firstLink' in o ? o.firstLink : { roleEvidence: true }; },
-    subscribe: async (f) => { w.calls.push('subscribe'); if (o.subscribeThrows) throw new Error('subscribe refused'); on = f; w.subAt = w.t; },
+    subscribe: async (f) => { w.calls.push('subscribe'); if (o.subscribeThrows) throw new Error('subscribe refused'); on = f; w.subAt = w.t; pump(); if (o.subscribeMs) await w.sleep(o.subscribeMs); },
     holdsRoot: async () => (o.readerRootAt !== undefined && w.t - w.joinAt >= o.readerRootAt ? true : (o.holdsRoot === undefined ? false : o.holdsRoot)),
-    leave: async () => { w.calls.push('leave'); if (o.leaveThrows) throw new Error('stuck'); w.left = o.leaveOk ?? true; return w.left; } };
-  w.roots = async () => { const r = (o.rootsAt ?? (() => [W]))(w.joined ? w.t - w.joinAt : -1, w); if (r === 'throw') throw new Error('census unknown'); return r.map((id) => ({ id })); };
-  w.winnerIds = async (id) => { w.calls.push('winnerIds'); w.askedWinner = id; if (o.heldThrows) throw new Error('not readable'); return 'held' in o ? o.held : [...EXP]; };
-  w.rec = makeReconcile({ reader: w.reader, roots: w.roots, winnerIds: w.winnerIds, now: () => w.t, sleep: async (ms) => { w.t += ms; pump(); } });
+    leave: async () => { w.calls.push('leave'); if (o.leaveThrows) throw new Error('stuck'); if (o.dupAtLeave && on) on(o.dupAtLeave); if (o.leaveMs) await w.sleep(o.leaveMs); w.left = o.leaveOk ?? true; if (o.dupAfterLeft && on) w.sleep(100).then(() => on(o.dupAfterLeft)); return w.left; } };
+  w.roots = async () => { const ms = w.joined ? w.t - w.joinAt : -1; if (o.rootsMs) { const d = o.rootsMs(ms, w); if (d > 0) await w.sleep(d); } const r = (o.rootsAt ?? (() => [W]))(ms, w); if (r === 'throw') throw new Error('census unknown'); return r.map((id) => ({ id })); };
+  w.winnerIds = async (id) => { w.calls.push('winnerIds'); w.askedWinner = id; if (o.heldMs) await w.sleep(o.heldMs); if (o.heldThrows) throw new Error('not readable'); return 'held' in o ? o.held : [...EXP]; };
+  w.rec = makeReconcile({ reader: w.reader, roots: w.roots, winnerIds: w.winnerIds, now: () => w.t, sleep: w.sleep });
   return w;
 };
-const run = async (o, expected = EXP, runObj = RUN) => { const w = world(o); let r = null, err = null; try { r = await w.rec(runObj, expected, w.tok); } catch (e) { err = String(e.message); } return { w, r, err }; };
+const run = async (o, expected = EXP, runObj = RUN, known = { survivor: W }) => { const w = world(o); let r = null, err = null, done = false, e0 = null;
+  const p = w.rec(runObj, expected, w.tok, known).then((v) => { r = v; }, (e) => { err = String(e.message); e0 = e; }).finally(() => { done = true; });
+  // every task runs until it waits; only then does time move to the earliest waker
+  for (let idle = 0; !done && idle < 50;) { for (let i = 0; i < 6; i++) await new Promise((res) => setImmediate(res)); if (done) break; if (w.step()) idle = 0; else idle++; }
+  await Promise.race([p, new Promise((res) => setTimeout(res, 50))]);
+  return { w, r, err, e0, hung: !done }; };
 // what the controller's gate reads of a reconciliation
-const gate = (r, sole = W) => r !== null && r.exactUnion === true && r.unionSource === 'winner' && r.freshReplayFull === true && r.readerRank === 7 && r.readerServes === false && r.readerSameRegion === true && r.readerFullMesh === true && Number.isFinite(r.replayMs) && r.replayMs <= 30_000 && r.winnerAtJoin === sole && r.winnerAtExit === sole && r.fullIds === true && r.roleEvidence === true && r.readerHeldRoot === false && r.rootsDuringReplay === 1 && r.rootsAfterReader === 1;
+const gate = (r, sole = W) => r !== null && r.exactUnion === true && r.unionSource === 'winner' && r.freshReplayFull === true && r.readerRank === 7 && r.readerServes === false && r.readerSameRegion === true && r.readerFullMesh === true && Number.isFinite(r.replayMs) && r.replayMs <= 30_000 && r.winnerAtJoin === sole && r.winnerAtExit === sole && r.fullIds === true && r.roleEvidence === true && r.readerHeldRoot === false && r.rootsDuringReplay === 1 && r.rootsAfterReader === 1 && r.winnerSteady === true;
 console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
 
 { // 1 the clean reconciliation
   const { w, r } = await run({});
   check('1 A CLEAN RECONCILIATION OPENS EVERY ITEM THE GATE READS OF IT: thirty full ids replayed once each 1.2 s after the subscribe, the winner holds exactly those thirty, one root from the join to after the reader left, the reader as stated. The reader joined, was asked for its first link, subscribed, was watched for 2.5 s at least, LEFT, and the roots were read again half a second later',
-    gate(r) && r.replayMs >= 1200 && r.replayMs <= 1300 && r.left === true && r.joined === true && J(w.calls.filter((c) => c !== 'winnerIds')) === J(['describe', 'join', 'firstLink', 'subscribe', 'leave']) && w.askedWinner === W && w.t >= 3000 && r.received === 30 && r.missing.length === 0, J([r && { replayMs: r.replayMs, left: r.left, roots: r.rootsDuringReplay, after: r.rootsAfterReader }, w.calls, w.t]));
+    gate(r) && r.replayMs >= 1200 && r.replayMs <= 1300 && r.left === true && r.joined === true && J(w.calls.filter((c) => c !== 'winnerIds')) === J(['describe', 'join', 'firstLink', 'subscribe', 'leave']) && w.askedWinner === W && w.t - 7_000_000 >= 3000 && r.received === 30 && r.missing.length === 0, J([r && { replayMs: r.replayMs, left: r.left, roots: r.rootsDuringReplay, after: r.rootsAfterReader }, w.calls, w.t]));
 }
 { // 2 the token, and the reader always leaves
   const dead = await run({ live: () => false }), afterDescribe = await run({ live: (w) => !w.calls.includes('describe') });
@@ -47,8 +54,8 @@ console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
   const late = await run({ deliver: EXP.map((id) => [id === mid(29) ? 31_000 : 1000, id]) });
   const dup = await run({ deliver: [...EXP.map((id) => [1000, id]), [1100, mid(3)]] }), extra = await run({ deliver: [...EXP.map((id) => [1000, id]), [1100, mid(99)]] });
   const slow = await run({ deliver: EXP.map((id) => [29_000, id]) });
-  check('3 EVERY ID ONCE, INSIDE THE BUDGET: one id that arrives after the 30 s budget leaves the replay unfinished (no replay time, one missing) and the watch ends at the budget; an id delivered twice and an id nobody expected each make the replay not full; a replay that completes at 29 s is full and reports its time',
-    late.r.replayMs === null && late.r.missing.length === 1 && late.r.freshReplayFull === false && late.w.t >= 30_000 && late.w.t < 31_000 + 600 && !gate(late.r) && dup.r.freshReplayFull === false && J(dup.r.duplicated) === J([mid(3)]) && extra.r.freshReplayFull === false && J(extra.r.unexpected) === J([mid(99)]) && gate(slow.r) && slow.r.replayMs >= 29_000, J([late.r.replayMs, late.r.missing.length, late.w.t, dup.r.duplicated, extra.r.unexpected, slow.r.replayMs]));
+  check('3 EVERY ID ONCE, INSIDE THE BUDGET: one id that arrives after the 30 s budget leaves the replay unfinished (no replay time, one missing): the watch ends at the budget, the reader leaves, and the roots are read for 5 s more; an id delivered twice and an id nobody expected each make the replay not full; a replay that completes at 29 s is full and reports its time',
+    late.r.replayMs === null && late.r.missing.length === 1 && late.r.freshReplayFull === false && late.w.t - 7_000_000 >= 35_000 && late.w.t - 7_000_000 < 35_600 && !gate(late.r) && dup.r.freshReplayFull === false && J(dup.r.duplicated) === J([mid(3)]) && extra.r.freshReplayFull === false && J(extra.r.unexpected) === J([mid(99)]) && gate(slow.r) && slow.r.replayMs >= 29_000, J([late.r.replayMs, late.r.missing.length, late.w.t, dup.r.duplicated, extra.r.unexpected, slow.r.replayMs]));
 }
 { // 4 the union, read from the winner itself
   const fewer = await run({ held: EXP.slice(1) }), more = await run({ held: [...EXP, mid(77)] }), twice = await run({ held: [...EXP.slice(1), EXP[1]] }), other = await run({ held: [...EXP.slice(1), mid(77)] });
@@ -79,6 +86,30 @@ console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
   let built = true; try { makeReconcile({ reader: { join: async () => true }, roots: async () => [], winnerIds: async () => [] }); built = false; } catch { /* refused */ }
   check('7 NOTHING IS GUESSED: a run that states no replay budget, and a reconciliation with nothing expected, are thrown before the reader is described or joined; a reader that lacks any of its six calls is not built',
     noBudget.err?.includes('replay budget') && noBudget.w.calls.length === 0 && nothing.err?.includes('nothing is expected') && nothing.w.calls.length === 0 && built === true, J([noBudget.err, nothing.err, built]));
+}
+{ // 8 the winner, at every sample (Aster f2f17427, 1)
+  const flip = await run({ rootsAt: (ms) => (ms >= 500 && ms < 1500 ? [X] : [W]) });                              // B at the join, A ALONE for a second, B at the exit
+  const hidden = await run({ subscribeMs: 2000, deliver: EXP.map((id) => [2100, id]), rootsAt: (ms) => (ms >= 300 && ms < 1700 ? [X] : [W]) });   // the same, wholly inside the subscribe's own wait
+  const hiddenHeld = await run({ heldMs: 2000, rootsAt: (ms, w) => (w.calls.includes('winnerIds') && !w.left && ms % 2000 > 300 && ms % 2000 < 1700 ? [X] : [W]) });
+  const noSurvivor = await run({}, EXP, RUN, {});
+  const blind = await run({ rootsAt: (ms) => (ms >= 1000 && ms < 1500 ? 'throw' : [W]) }), afterLeft = await run({ rootsAt: (ms, w) => (w.left ? [X] : [W]) });
+  check('8 THE WINNER IS COMPARED AT EVERY SAMPLE, AND THE SAMPLING DOES NOT STOP FOR AN AWAIT: B is the survivor. With B at the join, A alone for one second and B again at the exit the reconciliation reports the winner NOT steady and opens nothing. The same when A stands only while the subscribe is still resolving, and only while the winner\'s store is being read. A reconciliation that was told no survivor reports steady as unknown, not as true; so does one whose census could not answer for half a second. Another node standing as the one root AFTER the reader has left is not steady either, though the count still reads one',
+    flip.r?.winnerSteady === false && !gate(flip.r) && hidden.r?.winnerSteady === false && !gate(hidden.r) && hiddenHeld.r?.winnerSteady === false && noSurvivor.r?.winnerSteady === null && !gate(noSurvivor.r) && blind.r?.winnerSteady === null && afterLeft.r?.winnerSteady === false && afterLeft.r?.rootsAfterReader === 1 && !gate(afterLeft.r),
+    J([flip, hidden, hiddenHeld, noSurvivor].map((x) => [x.r?.winnerSteady ?? 'unsaid', gate(x.r), x.r?.rootsDuringReplay, x.err, x.hung])));
+}
+{ // 9 the replay time (finding 2)
+  const lateByAwait = await run({ deliver: EXP.map((id) => [id === mid(29) ? 30_050 : 1000, id]), rootsMs: (ms) => (ms >= 29_950 && ms < 30_050 ? 100 : 0) });   // the census is slow just as the last id arrives late
+  const slowSubscribe = await run({ deliver: EXP.map((id) => [0, id]), subscribeMs: 30_001 });                    // every id at once; the subscribe call itself resolves after the budget
+  const dupAtLeave = await run({ dupAtLeave: mid(3) }), dupAfterLeft = await run({ dupAfterLeft: mid(3) }), strayAfterLeft = await run({ dupAfterLeft: 'abcd' });
+  check('9 THE REPLAY TIME IS THE TIME OF THE LAST REQUIRED FIRST DELIVERY, STAMPED WHEN IT ARRIVES: an id that arrives 30,050 ms after the subscribe is over the 30 s budget whatever the census was doing at the time: the replay is not inside the budget and nothing opens. Thirty ids delivered at once are a full replay at about 0 ms even when the subscribe call itself resolves after 30 s. A duplicate that arrives while the reader is leaving is counted: the replay is not full. One that arrives after the reader has left is not this reader\'s replay and is not counted',
+    (lateByAwait.r?.replayMs === null || lateByAwait.r?.replayMs > 30_000) && !gate(lateByAwait.r) && slowSubscribe.r?.freshReplayFull === true && slowSubscribe.r?.replayMs !== null && slowSubscribe.r?.replayMs <= 100 && dupAtLeave.r?.freshReplayFull === false && J(dupAtLeave.r?.duplicated) === J([mid(3)]) && dupAfterLeft.r?.freshReplayFull === true && dupAfterLeft.r?.duplicated.length === 0 && strayAfterLeft.r?.received === 30 && strayAfterLeft.r?.fullIds === true && gate(strayAfterLeft.r),
+    J([[lateByAwait.r?.replayMs, gate(lateByAwait.r)], [slowSubscribe.r?.replayMs, slowSubscribe.r?.freshReplayFull], [dupAtLeave.r?.freshReplayFull, dupAtLeave.r?.duplicated], [lateByAwait.err, slowSubscribe.err, dupAtLeave.err]]));
+}
+{ // 10 teardown (finding 3)
+  const partial = await run({ joinThrows: true }), both = await run({ subscribeThrows: true, leaveOk: false }), bothThrow = await run({ joinThrows: true, leaveThrows: true });
+  check('10 EVERY JOIN ATTEMPT IS TORN DOWN, AND TWO FAILURES ARE TWO FAILURES: a join that attaches and then throws is followed by a leave, and the error carries that the reader left. A subscribe that fails with a reader that then will not leave reports BOTH, and carries that the reader did NOT leave. The same when the join and the leave both throw',
+    partial.r === null && partial.w.calls.includes('leave') && partial.err.includes('join failed') && partial.e0?.readerLeft === true && both.err.includes('subscribe refused') && both.err.includes('did not leave') && both.e0?.readerLeft === false && bothThrow.err.includes('join failed') && bothThrow.err.includes('did not leave') && bothThrow.e0?.readerLeft === false,
+    J([[partial.w.calls, partial.err, partial.e0?.readerLeft], [both.err, both.e0?.readerLeft], [bothThrow.err, bothThrow.e0?.readerLeft]]));
 }
 console.log(`\ntest-reader-driver: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

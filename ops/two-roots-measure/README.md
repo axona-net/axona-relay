@@ -735,3 +735,33 @@ Seen red: an epoch that moved after the first single-root reading was not flagge
 Mutants, 13 over the three rules: 13 caught. The fake world can now run on a whole other topic (`topicPrefix`), which the
 revision 8 case "an unversioned pair whose distance fallback names the survivor" needed once a mismatched full id was
 refused.
+
+## The reader, revision 2, and the controller's side of it (Aster f2f17427)
+
+Each case was seen to fail first: checks 8, 9 and 10 of `test-reader-driver.mjs` on the first driver, and
+`test-controller-r10.mjs` on `5d02bec`.
+
+**The winner is sampled by a loop of its own.** It starts at the join and stops when the reader has left, and it does not
+wait for the subscribe or for the read of the winner's store. `reconcile` takes a fourth argument, `{ survivor }`: the full
+id of the root the controller predicted and read as sole. `winnerSteady` is true only when EVERY sample, from the join to
+5 s after the departure, named that one node; false on one sample of another or of no single root; null when it was told
+no survivor or a sample could not be read. Seen red: B at the join, A alone for a second, B at the exit cleared.
+
+**The replay time is stamped in the delivery callback.** It is the monotonic time of the last required first delivery,
+less the time the subscribe was called. Seen red: a slow census let an id that arrived at 30,050 ms be reported at
+29,950; thirty ids delivered at once were reported at 30,001 because the subscribe call resolved late. The score is taken
+after the reader has left: a duplicate during the leave is counted, a delivery after it is not this reader's.
+
+**Every join attempt is torn down.** A join that throws is followed by a leave. Two failures are reported as two, and
+the error carries `readerLeft`.
+
+**R27, in the controller.** It hands the survivor to the reconciliation; item 19 needs `winnerSteady === true`; and the
+reader's departure is part of the clean-up: a reconciliation that was entered and threw without `readerLeft: true`,
+returned with the reader still joined, or never settled, is `cleanup-failed`.
+
+TRIAL VALUES (Orion 7746a08b, Aster f2f17427), not yet in the sheet: the watch goes on 5 s after the last required first
+delivery, the roots are read repeatedly for 5 s after the departure. NOT built: the controller computing the reader's rank
+from seven full ids, and the reciprocal check of the reader's links from seven live observations; the reader's four facts
+still come from its own `describe`.
+
+Mutants, 21 over the driver and R27: 21 caught, after five cases were added for four survivors of the first pass.

@@ -19,18 +19,41 @@
 // null, not 1. A winner whose ids were not read gives unionSource 'not-read'.
 // The gate needs each of these to be exactly what the run states.
 //
+// THE WINNER IS WATCHED BY A SAMPLER OF ITS OWN (revision 2; Aster f2f17427). It
+// starts at the join and stops when the reader has left, and it does not
+// wait for the subscribe or for the read of the winner's store. Every sample
+// is compared with the SURVIVOR the controller hands in: one sample of another
+// node, or of no single node, and `winnerSteady` is false; a sample that could
+// not be read and it is null. Told no survivor, it is null.
+//
+// THE REPLAY TIME is the monotonic time of the LAST REQUIRED FIRST DELIVERY,
+// stamped inside the delivery callback. It is never taken from a clock read
+// before an await. The score (missing, duplicated, unexpected) is taken AFTER
+// the reader has left, so a delivery during the leave is counted.
+//
+// EVERY JOIN ATTEMPT IS TORN DOWN. A join that throws is followed by a leave.
+// Two failures are reported as two, and the error says whether the reader
+// left (`readerLeft`).
+//
+// TRIAL VALUES, the reviewers' (Orion 7746a08b, Aster f2f17427): the watch
+// goes on 5 s after the last required first delivery; the roots are read
+// repeatedly for 5 s after the reader's confirmed departure.
+//
 // IDS ARE FULL IDS. `fullIds` is true only when every expected id and every
 // id the reader received is 64 hex. The comparison is by id and nothing else.
 // =====================================================================
 const MSG = /^[0-9a-f]{64}$/;
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function makeReconcile({ reader, roots, winnerIds, now = () => Date.now(), sleep = realSleep, pollMs = 50, minWatchMs = 2500, afterMs = 500 }) {
+export function makeReconcile({ reader, roots, winnerIds, now = () => performance.now(), sleep = realSleep, pollMs = 50, watchAfterReplayMs = 5000, afterMs = 5000 }) {
   for (const f of ['describe', 'join', 'firstLink', 'subscribe', 'holdsRoot', 'leave']) if (typeof reader?.[f] !== 'function') throw new Error(`makeReconcile: the reader has no ${f}`);
   if (typeof roots !== 'function' || typeof winnerIds !== 'function') throw new Error('makeReconcile: roots and winnerIds are needed');
   const bool = (v) => (v === true ? true : v === false ? false : null);
+  const rootIds = async () => { try { const r = await roots(); return Array.isArray(r) ? r.map((x) => x.id) : null; } catch { return null; } };
+  const winnerOf = (ids) => (ids !== null && ids.length === 1 ? ids[0] : null);
 
-  return async function reconcile(run, expected, tok) {
+  /** known: { survivor } is the full id of the root the controller predicted and read as sole. */
+  return async function reconcile(run, expected, tok, known = {}) {
     const budget = run?.reader?.replayBudgetMs;
     if (!Number.isFinite(budget) || budget <= 0) throw new Error('reconcile: the run states no replay budget');
     if (!Array.isArray(expected) || expected.length === 0) throw new Error('reconcile: nothing is expected, so nothing can be reconciled');
@@ -38,39 +61,56 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => Date.now()
     const d = (await reader.describe()) ?? {};
     const facts = { readerRank: Number.isInteger(d.rank) ? d.rank : null, readerServes: bool(d.serves), readerSameRegion: bool(d.sameRegion), readerFullMesh: bool(d.fullMesh) };
     if (tok.live() !== true) return { joined: false, stoppedEarly: true, ...facts };
-    const rootIds = async () => { try { const r = await roots(); return Array.isArray(r) ? r.map((x) => x.id) : null; } catch { return null; } };
-    const winnerOf = (ids) => (ids !== null && ids.length === 1 ? ids[0] : null);
-    const joined = await reader.join();
-    if (joined !== true) throw new Error('reconcile: the reader did not join');
-    let out, left = false;
+    const survivor = typeof known?.survivor === 'string' && known.survivor ? known.survivor : null;
+
+    // THE SAMPLER. One reading: the roots and whether the reader holds one. Its tallies are never reset.
+    const seen = { min: Infinity, max: 0, unknown: false, readerHeld: false, other: false, n: 0 };
+    const sample = async () => {
+      const ids = await rootIds(); seen.n++;
+      if (ids === null) seen.unknown = true; else { seen.min = Math.min(seen.min, ids.length); seen.max = Math.max(seen.max, ids.length); if (ids.length !== 1 || (survivor !== null && ids[0] !== survivor)) seen.other = true; }
+      const h = await reader.holdsRoot(); if (h === true) seen.readerHeld = true; else if (h !== false) seen.unknown = true;
+      return ids;
+    };
+    let sampling = false, loop = Promise.resolve();
+    const startSampler = () => { sampling = true; loop = (async () => { while (sampling) { await sample(); if (!sampling) break; await sleep(pollMs); } })(); };
+
+    const want = new Set(expected), counts = new Map(), firstAt = new Map();
+    let t0 = null, lastNeededAt = null, main = null, mainErr = null, left = false, leaveErr = null, attempted = false, closed = false;
     try {
-      const winnerAtJoin = winnerOf(await rootIds());
-      const roleEvidence = (await reader.firstLink())?.roleEvidence === true;
-      const got = new Map(), t0 = now(); let replayMs = null, min = Infinity, max = 0, unknown = false, readerHeld = false;
-      await reader.subscribe((id) => { got.set(id, (got.get(id) || 0) + 1); });
-      for (;;) {
-        const el = now() - t0, ids = await rootIds();
-        if (ids === null) unknown = true; else { min = Math.min(min, ids.length); max = Math.max(max, ids.length); }
-        const h = await reader.holdsRoot(); if (h === true) readerHeld = true; else if (h !== false) unknown = true;
-        if (replayMs === null && expected.every((k) => got.has(k))) replayMs = el;
-        if ((replayMs !== null && el >= minWatchMs) || el >= budget) break;
-        await sleep(pollMs);
-      }
-      const atExit = await rootIds(), winnerAtExit = winnerOf(atExit);
+      attempted = true;
+      if ((await reader.join()) !== true) throw new Error('reconcile: the reader did not join');
+      const winnerAtJoin = winnerOf(await sample());
+      startSampler();
+      const fl = await reader.firstLink(), roleEvidence = fl?.roleEvidence === true, roleEvents = Array.isArray(fl?.roleEvents) ? fl.roleEvents.slice() : null;
+      t0 = now();
+      await reader.subscribe((id) => { if (closed) return; const t = now(); counts.set(id, (counts.get(id) || 0) + 1); if (!firstAt.has(id)) { firstAt.set(id, t); if (lastNeededAt === null && want.has(id) && expected.every((k) => firstAt.has(k))) lastNeededAt = t; } });
+      // until 5 s have passed since the last required first delivery; or, with the replay unfinished, until the budget is spent
+      for (;;) { const t = now(); if (lastNeededAt !== null ? t - lastNeededAt >= watchAfterReplayMs : t - t0 >= budget) break; await sleep(pollMs); }
+      const winnerAtExit = winnerOf(await sample());
       let held = null; if (winnerAtExit !== null) { try { const h = await winnerIds(winnerAtExit); held = Array.isArray(h) ? h : null; } catch { held = null; } }
-      const missing = expected.filter((k) => !got.has(k)), duplicated = [...got].filter(([, c]) => c > 1).map(([k]) => k), unexpected = [...got.keys()].filter((k) => !expected.includes(k));
-      const clean = missing.length === 0 && duplicated.length === 0 && unexpected.length === 0;
-      const want = new Set(expected);
-      out = { joined: true, stoppedEarly: false, expected: expected.length, received: got.size, missing, duplicated, unexpected, freshReplayFull: clean, replayMs,
-        exactUnion: held !== null && held.length === want.size && new Set(held).size === held.length && held.every((k) => want.has(k)), unionSource: held !== null ? 'winner' : 'not-read', winnerHolds: held !== null ? held.length : null,
-        ...facts, fullIds: expected.every((k) => MSG.test(k)) && [...got.keys()].every((k) => MSG.test(k)), roleEvidence, winnerAtJoin, winnerAtExit,
-        readerHeldRoot: unknown && !readerHeld ? null : readerHeld, rootsDuringReplay: unknown ? null : (min === 1 && max === 1 ? 1 : (min === 0 ? 0 : max)) };
-    } finally {
-      try { left = (await reader.leave()) === true; } catch { left = false; }
+      main = { winnerAtJoin, winnerAtExit, held, roleEvidence, roleEvents };
+    } catch (e) { mainErr = e; }
+    // TEARDOWN, whatever happened above: the reader is asked to leave once a join was attempted, and the sampler runs until it has.
+    if (attempted) { try { left = (await reader.leave()) === true; } catch (e) { left = false; leaveErr = e; } }
+    closed = true;                                                    // the reader has left (or would not): nothing delivered from here on is its replay
+    sampling = false; await loop;
+    if (mainErr || !left) {
+      const parts = []; if (mainErr) parts.push(String(mainErr.message || mainErr)); if (!left) parts.push(`the reader did not leave${leaveErr ? ` (${String(leaveErr.message || leaveErr).slice(0, 60)})` : ''}; it may stand as a path between the two groups`);
+      const err = new Error((parts[0].startsWith('reconcile:') ? '' : 'reconcile: ') + parts.join('; AND ')); err.readerLeft = left; throw err;
     }
-    if (!left) throw new Error('reconcile: the reader did not leave; it may stand as a path between the two groups');
-    await sleep(afterMs);
-    const after = await rootIds();
-    return { ...out, left: true, rootsAfterReader: after === null ? null : after.length };
+    // THE SCORE, after the reader has left: whatever was delivered up to its departure is counted.
+    const missing = expected.filter((k) => !firstAt.has(k)), duplicated = [...counts].filter(([, c]) => c > 1).map(([k]) => k), unexpected = [...counts.keys()].filter((k) => !want.has(k));
+    const clean = missing.length === 0 && duplicated.length === 0 && unexpected.length === 0, held = main.held;
+    // AFTER THE DEPARTURE: the roots read again and again for afterMs, not once.
+    const after = { min: Infinity, max: 0, unknown: false, other: false, n: 0 }, tA = now();
+    for (;;) { const ids = await rootIds(); after.n++; if (ids === null) after.unknown = true; else { after.min = Math.min(after.min, ids.length); after.max = Math.max(after.max, ids.length); if (ids.length !== 1 || (survivor !== null && ids[0] !== survivor)) after.other = true; } if (now() - tA >= afterMs) break; await sleep(pollMs); }
+    const count = (x) => (x.unknown ? null : (x.min === 1 && x.max === 1 ? 1 : (x.min === 0 ? 0 : x.max)));
+    return { joined: true, stoppedEarly: false, left: true, expected: expected.length, received: counts.size, missing, duplicated, unexpected, freshReplayFull: clean,
+      replayMs: lastNeededAt === null ? null : lastNeededAt - t0,
+      exactUnion: held !== null && held.length === want.size && new Set(held).size === held.length && held.every((k) => want.has(k)), unionSource: held !== null ? 'winner' : 'not-read', winnerHolds: held !== null ? held.length : null,
+      ...facts, fullIds: expected.every((k) => MSG.test(k)) && [...counts.keys()].every((k) => MSG.test(k)), roleEvidence: main.roleEvidence, roleEvents: main.roleEvents, winnerAtJoin: main.winnerAtJoin, winnerAtExit: main.winnerAtExit,
+      // steady: every sample, from the join until after the departure, named the one survivor. null: told no survivor, or a sample could not be read.
+      winnerSteady: survivor === null || seen.unknown || after.unknown ? null : !(seen.other || after.other), samples: seen.n, samplesAfter: after.n,
+      readerHeldRoot: seen.unknown && !seen.readerHeld ? null : seen.readerHeld, rootsDuringReplay: count(seen), rootsAfterReader: count(after) };
   };
 }

@@ -261,6 +261,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   const due = (what) => { if (!(mono() <= deadlineAt)) throw new Deadline(what); };
   // R10: every call is kept until it settles. `tok.live()` is what a driver asks immediately before it writes.
   let phase = 'run'; const open = new Set(), tok = { live: () => phase === 'run' };
+  let readerState = 'not-called';                                       // R27: not-called | called | left | unverified
   const callMs = Number.isFinite(run.callMs) && run.callMs > 0 ? run.callMs : Infinity;
   // A call that WRITES (a control, a cut, a message, a reader node joining) is marked; one that only reads is not.
   const track = (what, fn, writes) => { const o = { what, writes }; const p = Promise.resolve().then(fn); o.done = p.then(() => { open.delete(o); }, () => { open.delete(o); }); open.add(o); return p; };
@@ -476,12 +477,19 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, wrongSource, taken: sent.length, queueProblems, lifecycleProblems, fullRoundsClean, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
     rep.replicaFrames = fault.filter((r) => r.replicate === true).length; rep.syncFrames = fault.filter((r) => r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
-    rep.reconcile = await ask('the reconciliation', () => d.reconcile(run, expected, tok), true);   // a reader node joins: a write
+    // R27 (revision 10; Aster f2f17427). The reconciliation is TOLD which root must stand: the survivor this run predicted and
+    // read as sole. And the reader's DEPARTURE is tracked from here: a reader that joined and is not known to have left is a
+    // failure of the clean-up, whatever else the run did.
+    const survivor = isId(rep.soleRoot) && rep.expectedRootOk === true ? rep.soleRoot : (isId(rep.soleRoot) ? rep.soleRoot : null);
+    // `called` is set only when the driver is really entered: a stop asked before the call leaves it not-called.
+    try { rep.reconcile = await ask('the reconciliation', () => { readerState = 'called'; return d.reconcile(run, expected, tok, { survivor }); }, true); }   // a reader node joins: a write
+    catch (e) { if (readerState === 'called') readerState = e?.readerLeft === true ? 'left' : 'unverified'; throw e; }
+    if (readerState === 'called') readerState = rep.reconcile?.joined === true ? (rep.reconcile.left === true ? 'left' : 'unverified') : 'left';
     // R9: the run states its reader, and the gate needs THAT reader. Nothing stated is nothing shown.
     const want = run.reader, got = rep.reconcile;
     rep.readerAsStated = !!want && !!got && Number.isInteger(want.rank) && got.readerRank === want.rank && typeof want.serves === 'boolean' && got.readerServes === want.serves && want.sameRegion === true && got.readerSameRegion === true && want.fullMesh === true && got.readerFullMesh === true;
     rep.replayInLimit = !!want && !!got && Number.isFinite(want.replayBudgetMs) && Number.isFinite(got.replayMs) && got.replayMs >= 0 && got.replayMs <= want.replayBudgetMs;
-    rep.winnerHeld = !!got && isId(rep.soleRoot) && got.winnerAtJoin === rep.soleRoot && got.winnerAtExit === rep.soleRoot;
+    rep.winnerHeld = !!got && isId(rep.soleRoot) && got.winnerAtJoin === rep.soleRoot && got.winnerAtExit === rep.soleRoot && got.winnerSteady === true;   // steady: at EVERY sample, not only the two ends
     // R4: separation for the WHOLE cut, asked after the release was acknowledged. No answer is a bad answer, and so is no count.
     if (typeof d.suspect !== 'function') { rep.suspect = true; rep.suspectWhy = ['no suspect driver: separation is unproven']; }
     else {
@@ -505,6 +513,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // R10: ONE deadline for the whole clean-up. From here no token of the run is live.
     phase = 'cleanup';
     const problems = [], cms = Math.max(1, run.cleanupMs ?? 30_000), by = mono() + cms, lateBy = () => mono() > by;
+    if (readerState === 'called') readerState = 'unverified';             // the reconciliation was entered and never settled: nobody saw the reader leave
+    rep.readerDeparture = readerState; if (readerState === 'unverified') problems.push('the reader joined and is not known to have left the mesh');
     // An abandoned call may still be about to write. Wait for it, inside half the reserve, so that the release comes AFTER it.
     if ([...open].some((o) => o.writes)) { let timer = null; await Promise.race([Promise.all([...open].filter((o) => o.writes).map((o) => o.done)), new Promise((r) => { timer = setTimeout(r, Math.max(1, Math.min(cms / 2, 2 ** 31 - 1))); })]); clearTimeout(timer); }
     const NOT = 'not answered in the clean-up reserve', latched = [...open].filter((o) => o.writes), hadFrame = frameTouched, hadLink = linkTouched;   // R14

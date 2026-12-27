@@ -111,7 +111,7 @@ const d = {
   // (1 closest, 7 farther than all six). The default reader is rank 7 and refuses a root outright. Every participant, the
   // reader included, is counted for a root from the reader's first link until after it has gone. The id union is read from
   // the winner's own cache, apart from what the reader was sent.
-  reconcile: async (run, expected) => {
+  reconcile: async (run, expected, tok, known = {}) => {
     const wants = [].concat(run.readerRank ?? 7), serves = run.readerServes === true; let want = null;   // a rank, or a list of acceptable ranks
     const rankOf = (big) => 1 + raw.filter((p) => (p.big ^ S.T) < (big ^ S.T)).length;
     let ident = null;
@@ -119,8 +119,9 @@ const d = {
     if (!ident) throw new Error(`no reader id of rank ${wants.join(' or ')} in 400 draws`);
     const fresh = await makePeer(100 + extra.length, ident, { neverRoot: !serves }); extra.push(fresh);
     const isRoot = (p) => S.role(p)?.isRoot === true;
-    let min = Infinity, max = 0, readerHeld = false;
-    const sample = () => { const n = [...raw, fresh].filter(isRoot).length; min = Math.min(min, n); max = Math.max(max, n); if (isRoot(fresh)) readerHeld = true; };
+    let min = Infinity, max = 0, readerHeld = false, other = false;
+    // every sample is compared with the survivor the controller handed in (revision 10): one root, and that one
+    const sample = () => { const rs = [...raw, fresh].filter(isRoot), n = rs.length; min = Math.min(min, n); max = Math.max(max, n); if (isRoot(fresh)) readerHeld = true; if (n !== 1 || (known.survivor && rs[0].hex !== known.survivor)) other = true; };
     await link(fresh, S.A[1]); await link(fresh, S.A[2]); sample();
     const winnerNow = () => { const w = raw.filter(isRoot); return w.length === 1 ? w[0].hex : null; }, winnerAtJoin = winnerNow();
     // The replay is TIMED against a budget (30 s unless the run says), not looked at once: a first replay has been seen 15 s after
@@ -140,7 +141,7 @@ const d = {
     return { expected: expected.length, received: got.size, missing, duplicated: dup, unexpected, clean, freshReplayFull: clean, replayMs,
       exactUnion: union, unionSource: 'winner', winnerHolds: held ? held.length : null,
       // What this sim's reader IS, said as it is: two links of six, its region not established, ids compared by message key.
-      readerSameRegion: null, readerFullMesh: false, fullIds: false, roleEvidence: true, winnerAtJoin, winnerAtExit,
+      readerSameRegion: null, readerFullMesh: false, fullIds: false, roleEvidence: true, winnerAtJoin, winnerAtExit, winnerSteady: known.survivor ? !other : null,
       readerRank: want, readerServes: serves, readerHeldRoot: readerHeld, rootsDuringReplay: min === 1 && max === 1 ? 1 : (min === 0 ? 0 : max), rootsAfterReader: after };
   },
   stopCheck: async () => null,
