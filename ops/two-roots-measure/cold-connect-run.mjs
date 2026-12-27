@@ -3,7 +3,8 @@
 // THE RUNNER of the cold-connection capture. RUN BY HAND, never by the suite.
 //   node cold-connect-run.mjs <kernel worktree> <relay checkout> <out.jsonl> <attempts> [windowMs] [mode]
 // mode is any of these words joined by +: plain, link-cut (the link cut installed, cutting nothing), one-side (only end a
-// dials: b is not told of a, so no attempt is replaced), sync (a signal is handed over at once, not in a microtask).
+// dials: b is not told of a, so no attempt is replaced), sync (a signal is handed over at once, not in a microtask),
+// loopback (the runner's ICE configuration carries the library's bindAddress 127.0.0.1; the kernel is not changed).
 // Each attempt is a FRESH node process: two kernel MeshManagers on real RTCPeerConnection (node-datachannel), signalled by
 // direct calls, NO bridge, NO ICE server, host candidates only. Nothing leaves this machine; no relay and no bridge is
 // touched. One JSON line per attempt goes to <out.jsonl>: the capture, the wall time, this machine's 1-minute load, and
@@ -27,7 +28,7 @@ if (args[0] === '--child') {
   const P = {}, t0 = performance.now();
   const mk = (name, other) => { const events = [], got = [];
     const m = new MeshManager({ sendSignal: (to, payload) => { const hand = () => { try { P[to]?.mesh.onSignal(name, payload); } catch { /* */ } }; if (syncSignal) hand(); else queueMicrotask(hand); return true; }, log: (ev) => events.push([Math.round(performance.now() - t0), ev]) });
-    m._iceConfig = () => ({ iceServers: [] }); m.setMyId(name); if (linkCut) linkCut(m); m.onMessage((from, payload) => { if (payload && typeof payload.tag === 'string') got.push(payload.tag); });
+    m._iceConfig = () => (mode.includes('loopback') ? { iceServers: [], bindAddress: '127.0.0.1' } : { iceServers: [] }); m.setMyId(name); if (linkCut) linkCut(m); m.onMessage((from, payload) => { if (payload && typeof payload.tag === 'string') got.push(payload.tag); });
     return { mesh: m, events, got, other }; };
   P.a = mk('a', 'b'); P.b = mk('b', 'a');
   const end = (k) => ({ state: () => ({ connected: P[k].mesh._peers?.get(P[k].other)?.pc?.connectionState === 'connected', open: P[k].mesh.isConnected(P[k].other) }), send: async (tag) => { P[k].mesh.send(P[k].other, { type: 'cold-probe', tag }); }, received: () => P[k].got.slice() });

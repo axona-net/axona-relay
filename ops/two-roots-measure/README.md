@@ -955,3 +955,11 @@ So the no-open belongs to a check that travels from this Mac's LAN address to it
 does not show it. NOT shown: whether a wired interface, another machine or Linux does the same; whether the library
 mishandles a check to its own interface address or the Mac's network stack drops it; what a relay does, which holds many
 connections. `node-datachannel` here is 0.33.6.
+
+The same with the kernel (11:32Z to 11:35Z): `cold-connect-run.mjs ... loopback` puts the same `bindAddress` in the
+runner's ICE configuration, and the kernel passes it to the library unchanged. 1,800 attempts, two real `MeshManager`
+objects at `7c0c3fc`: NONE stuck in checking, where the LAN-address runs had 104 of 9,003. ONE attempt failed another
+way: ICE went on to its later states at both ends inside 10 ms, then the offering end's connection changed state and the
+mesh tore it down. That is the shape seen twice in 12,600 unbound bare attempts ("ice connected at both ends, then one
+end closed"). Three sightings in about 29,000 attempts of all kinds. It is a second, rarer failure, it is not the stuck
+check, and this capture does not say what it is.
