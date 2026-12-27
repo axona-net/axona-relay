@@ -112,7 +112,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
       const tHex = lc(payload?.topicId ?? '');
       if (!c.topics || !c.topics.some((pre) => tHex.startsWith(pre))) return send();
       if (!c.replicate) {
-        if (c.syncTrace) log({ at: now(), type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, replicate: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: null });
+        if (c.syncTrace) log({ at: now(), runId, relay: slot, trace: true, type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, replicate: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: null });
         return send();
       }
     } else if (!c.types.has(type)) return send();
@@ -130,7 +130,7 @@ export function createFaultSwitch({ controlPath = process.env.TWO_ROOTS_FAULT_CO
     // or delays one. It is how a run shows custody moving beside the round.
     if (isSync && c.topics && c.syncTrace && !c.sync) {
       const tHex = lc(payload?.topicId ?? '');
-      if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
+      if (c.topics.some((pre) => tHex.startsWith(pre))) log({ at: now(), runId, relay: slot, trace: true, type, from: fromShort, to: targetHex.slice(0, 10), corr: '', topic: tHex.slice(0, 12), sync: true, action: 'pass', why: 'sync-trace', delayMs: 0, msgs: Array.isArray(payload?.msgs) ? payload.msgs.length : null, sinceHw: Number.isFinite(payload?.sinceHw) ? payload.sinceHw : null });
       return send();
     }
     if (!isRound && !isRepl && !(c.sync && c.topics && isSync)) return send();

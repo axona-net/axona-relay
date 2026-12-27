@@ -713,3 +713,25 @@ THREE NUMBERS ARE GIVEN TO IT AND THE SHEET STATES NONE: the deadline, the heart
 `test-release-watchdog.mjs`: 7 checks, six real control readers and six real frame switches on a temp directory, a manual
 clock. 24 mutants: 20 caught by a failing check, 3 by the suite crashing or not ending inside 60 s (the deadline ignored,
 never giving up, the report not written), 1 survived and was closed with check 4b.
+
+## Revision 9 (Aster 05f4bcea)
+
+Three rules, each written after its case was seen to fail on `d0c89ba`. `test-controller-r9.mjs`: 3 checks.
+
+**R24, trace rows.** The frame switch's two sync-trace log sites wrote neither `runId` nor `relay`, so `readEvidence`
+refused any run that had one ordinary pull, answer or replication beside its round. Both sites now stamp both and mark
+the row `trace: true`. The controller holds three classes of frame row: a decision, its outcome, and passive trace. Trace
+is counted on its own (`rep.traceFrames`) and is never a hand-over frame. Check A1 sends frames through the REAL switch
+into six log files and reads them back with `readEvidence`: the round alone, each trace type beside it, and all three.
+
+**R25, one topic id.** What `d.topic` returns is validated once and copied before any control is written: a 12-hex prefix
+and the full 66-hex id that BEGINS with it. A full id of another topic, a short one, or none, ends the run as an error
+with nothing written. Seen red: a full id of another topic, with the real prefix kept, moved the prediction and cleared.
+
+**R26, the claim watch.** Once the two claims are frozen, every reading of the roots is compared with them. An epoch that
+differs latches `rep.claimChanged`; a frozen claimant read with no epoch latches `rep.claimUnknown`. Neither is cleared.
+Seen red: an epoch that moved after the first single-root reading was not flagged.
+
+Mutants, 13 over the three rules: 13 caught. The fake world can now run on a whole other topic (`topicPrefix`), which the
+revision 8 case "an unversioned pair whose distance fallback names the survivor" needed once a mismatched full id was
+refused.

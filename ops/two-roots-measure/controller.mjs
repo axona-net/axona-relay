@@ -287,7 +287,11 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   class Foreign extends Error {}
   class ControlLost extends Error {}
   // R16: with a roster, EVERY snapshot is checked. A root that is not one of the six on its own side ends the run.
-  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); if (Array.isArray(roster)) for (const x of r) if ((x.side !== 'A' && x.side !== 'B') || member(x.id)?.side !== x.side) throw new Foreign(`a root (${p10(x.id)}, side ${x.side ?? 'unsaid'}) is not a relay of the roster on its own side`); return r; };
+  // R26 (revision 9): once the two claims are frozen, EVERY reading of the roots is compared with them. An epoch that differs
+  // from the frozen one latches `changed`; a frozen claimant read with no epoch latches `unknown`. Neither is ever cleared.
+  const claimWatch = { frozen: null, changed: false, unknown: false };
+  const watchClaims = (r) => { if (!claimWatch.frozen) return; for (const x of r) { const f0 = claimWatch.frozen.find((c) => c.id === x.id); if (!f0) continue; if (!Number.isInteger(x.epoch)) claimWatch.unknown = true; else if (x.epoch !== f0.epoch) claimWatch.changed = true; } rep.claimChanged = claimWatch.changed; rep.claimUnknown = claimWatch.unknown; };
+  const rootsNow = async () => { const r = await d.roots(); if (!Array.isArray(r)) throw new Error('roots driver returned no list'); watchClaims(r); if (Array.isArray(roster)) for (const x of r) if ((x.side !== 'A' && x.side !== 'B') || member(x.id)?.side !== x.side) throw new Foreign(`a root (${p10(x.id)}, side ${x.side ?? 'unsaid'}) is not a relay of the roster on its own side`); return r; };
   try {
     if (typeof d.stopCheck !== 'function') throw new Error('no stop driver: a run with nothing that can stop it is not started');
     if (!Number.isFinite(bound) || !(bound > 0)) throw new Error('the run has no finite bound');
@@ -300,7 +304,17 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       if (w === null) throw new Error('the run states no count of writes per side');
       if (pl + w.A + w.B !== run.expectedMessages) throw new Error(`the run's counts do not add up: preload ${pl} + ${w.A} writes on A + ${w.B} on B is not ${run.expectedMessages}`);
     }
-    const topic = await effect('topic', () => d.topic(run)); rep.topic = topic.prefix;
+    // R25 (revision 9). ONE TOPIC ID. What the topic driver returns is validated once and COPIED here, before any control is
+    // written: a 12-hex prefix and the full 66-hex id that begins with it. The logs are read by the prefix and the expected root
+    // is predicted from the full id, so the two must be one topic. Nothing the driver's object says later is read.
+    const topic0 = await effect('topic', () => d.topic(run));
+    const tPrefix = typeof topic0?.prefix === 'string' ? topic0.prefix.toLowerCase() : null, tFull = typeof topic0?.full === 'string' ? topic0.full.toLowerCase() : null;
+    if (run.gate === true || tFull !== null) {
+      if (tPrefix === null || !/^[0-9a-f]{12}$/.test(tPrefix)) throw new Error('the topic driver gave no 12-hex topic prefix');
+      if (tFull === null || !/^[0-9a-f]{66}$/.test(tFull)) throw new Error('the topic driver gave no full 66-hex topic id');
+      if (!tFull.startsWith(tPrefix)) throw new Error('the full topic id does not begin with the topic prefix: they are two topics');
+    }
+    const topic = Object.freeze({ prefix: tPrefix ?? topic0.prefix, full: tFull ?? undefined }); rep.topic = topic.prefix;
     frameTouched = true;
     await effect('control written', () => d.setControl({ ...(run.fault || {}), enabled: true, topics: [topic.prefix], syncTrace: true }, tok));
     const pre = await effect('preloaded', () => d.preload(run, tok));
@@ -345,6 +359,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const claims = Object.freeze(two.map((r) => Object.freeze({ id: r.id, epoch: r.epoch })));
     const regionRoles = typeof d.regionRoles === 'function' ? await ask('the region-roles setting', () => d.regionRoles(run)) : undefined;
     const prediction = predictRoot({ topicId: topic.full, claims, regionRoles });
+    claimWatch.frozen = claims; rep.claimChanged = false; rep.claimUnknown = false;
     rep.prediction = { proven: prediction.proven, rule: prediction.rule, versioned: prediction.versioned, why: prediction.why, winner: prediction.winner === null ? null : p10(prediction.winner), epochs: claims.map((c) => ({ id: p10(c.id), epoch: c.epoch ?? null })) };
     await ask('the controls before the release', controls);          // both controls as written, through the read of the split
     const rel = await ask('the release', () => d.linkRelease(run), true); rep.releasedAt = now();
@@ -373,7 +388,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
         // from an unversioned claim (epoch 0: the distance fallback, not the versioned merge this trial is of), opens nothing.
         rep.expectedRootOk = prediction.proven === true && prediction.versioned === true && prediction.winner === sole;
         // flagged apart: the survivor's claim is not the one that was frozen (its epoch moved between the cut and the read)
-        const frozen = claims.find((c) => c.id === sole) ?? null; rep.claimChanged = frozen === null ? null : frozen.epoch !== soleEpoch;
+        rep.claimChanged = claimWatch.changed; rep.claimUnknown = claimWatch.unknown;   // as read so far; the watch below goes on
         rep.outcome = steady ? 'converged' : 'unstable';
       }
     }
@@ -399,7 +414,12 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const rows = rawRows.filter((r) => mineRow(r, r.relay)).map((r) => (isId(r.ctx?.corr) && fullOf(r.ctx.corr) ? { ...r, ctx: { ...r.ctx, corr: fullOf(r.ctx.corr) } } : r));
     const faultAll = (ev?.faultRows ?? []).filter((r) => r.topic === topic.prefix && mineRow(r, r.relay));
     // decisions and outcomes apart: an OUTCOME row is what the route answered for one emission of one relay (revision 7)
+    // R24 (revision 9; Aster 05f4bcea). THREE CLASSES of frame row: a DECISION (an emission the switch shaped or passed, with an
+    // emission id), its OUTCOME, and PASSIVE TRACE (an ordinary pull, answer or replication the switch only recorded: no round, no
+    // emission id, `trace` or why "sync-trace"). Trace is counted on its own and is never a hand-over frame.
+    const isTrace = (r) => r.trace === true || r.why === 'sync-trace';
     const fault = faultAll.filter((r) => r.action !== 'outcome'), outcomes = faultAll.filter((r) => r.action === 'outcome');
+    rep.traceFrames = faultAll.filter(isTrace).length;
     const rounds = scoreRounds(rows).filter((r) => r.topic === topic.prefix);
     rep.rounds = rounds; rep.summary = summarize(rounds); rep.fault = faultSummary(fault);
     rep.rowsRead = { observations: rows.length, notOfThisRun: rawRows.length - rows.length, fullRounds: fulls.length };
@@ -433,7 +453,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // release carries the FULL round id, well formed, and its short id is that id's first 8 hex (or the full id itself). An emission that breaks any of this is a
     // lifecycle problem, and ONE problem anywhere shuts the item: evidence that contradicts itself proves nothing.
     const place = new Map(faultAll.map((r, i) => [r, Number.isInteger(r.seq) ? r.seq : i])), ems = new Map();
-    for (const r of faultAll) { if (!Number.isInteger(r.eid)) continue; const k = key(r); if (!ems.has(k)) ems.set(k, []); ems.get(k).push(r); }
+    for (const r of faultAll) { if (isTrace(r) || !Number.isInteger(r.eid)) continue; const k = key(r); if (!ems.has(k)) ems.set(k, []); ems.get(k).push(r); }
     let lifecycleProblems = 0; const counted = [];
     for (const rows of ems.values()) {
       rows.sort((a, b) => place.get(a) - place.get(b));

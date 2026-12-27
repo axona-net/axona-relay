@@ -19,12 +19,14 @@ export function world(o = {}) {
   const w = { t: 0, log: [], frameOn: false, linkCut: false, stoppedAt: null, firstSole: false, sawChange: false, releasedAt: null,
     stopAtCall: null, stopIn: null, throwAt: null, breakAt: null, splits: true, sides: ['A', 'B'], ids: [A_ID, B_ID], edgeAfterMs: 4000, healAfterMs: 3000, flapAtMs: null, assisted: false,
     ackRelease: true, releaseThrows: false, clearThrows: false, finalReleaseNack: false, evidenceComplete: true, rows: true, roundsDiffer: false, reconcileOk: true,
-    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, cutNack: false, controlLostAt: null, rowRunId: 'r'.repeat(24), noCorrMap: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, epochs: null, regionRoles: false, noEpoch: false, noFullTopic: false, soleFlip: false, costMs: {}, ...o };
+    reconcile: null, rowsAt: 'window', offerEarly: false, completeEarly: false, shortFrom: false, corrAmbiguous: false, noWrites: false, clearNack: false, cutNack: false, controlLostAt: null, rowRunId: 'r'.repeat(24), noCorrMap: false, suspect: { known: true, rebinds: 0, unbound: 0, paths: 0 }, noSuspectDriver: false, expectedRoot: B_ID, topicPrefix: null, epochs: null, regionRoles: false, noEpoch: false, noFullTopic: false, soleFlip: false, costMs: {}, ...o };
   let calls = 0, soleReads = 0;
   // every driver call: counted, logged, may cost time (costMs[name]), may throw, may be where a stop first becomes visible (stopIn)
   const call = (name) => { calls++; w.log.push(name); if (w.costMs[name]) w.t += w.costMs[name]; if (w.stopIn === name) w.stopNow = true; if (w.throwAt === name) throw new Error(`${name} failed`); };
   // w.real: the clock is the machine's and sleeps are real (for the hard-deadline cases). Otherwise time moves only when slept or spent.
   const T = () => (w.real ? performance.now() : w.t);
+  // the run's topic: the fixed one, or another topic WHOLE (its prefix, its rows, its full id) when a case needs a topic nearer B
+  const TP = w.topicPrefix ?? TOPIC;
   const now = T; const sleep = w.real ? (ms) => new Promise((r) => setTimeout(r, ms)) : async (ms) => { w.t += ms; };
   const split = () => [{ id: w.ids[0], side: w.sides[0] }, { id: w.ids[1], side: w.sides[1] }];
   // each root's claim epoch. By default B, the expected survivor, holds the higher one; a world told to expect another root gives A the higher
@@ -43,7 +45,7 @@ export function world(o = {}) {
   const C = 'c1c1c1c1', C2 = 'c2c2c2c2', F = C + 'af'.repeat(12), F2 = C2 + 'af'.repeat(12);
   const d = {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
-    topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TOPIC } : { prefix: TOPIC, full: w.fullTopic ?? TOPIC + '0'.repeat(54) }; },
+    topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TP } : { prefix: TP, full: w.fullTopic ?? TP + '0'.repeat(54) }; },
     regionRoles: async () => { call('regionRoles'); return w.regionRoles; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
@@ -61,7 +63,7 @@ export function world(o = {}) {
     // offerEarly puts only the round's OFFER before the release, completeEarly only its COMPLETION. rowsAt 'before-release' puts every row before the release; 'after-removal' puts them at the read, after the control went.
     evidence: async () => { call('evidence'); if (w.hangAt === 'evidence') return new Promise(() => {}); if (w.lateMs) await new Promise((r) => setTimeout(r, w.lateMs));
       const t0 = w.rowsAt === 'before-release' ? (w.cutAt ?? 0) + 10 : w.rowsAt === 'after-removal' ? T() - 400 : (w.releasedAt ?? 0) + w.edgeAfterMs + 100;
-      const CA = C + 'aa'.repeat(12), CB = C + 'bb'.repeat(12), obs = (c, dt) => [{ runId: w.rowRunId, t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TOPIC, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TOPIC, corr: c }, relay: 'b2-1' }];
+      const CA = C + 'aa'.repeat(12), CB = C + 'bb'.repeat(12), obs = (c, dt) => [{ runId: w.rowRunId, t: w.offerEarly ? (w.cutAt ?? 0) + 10 : t0 + dt, ev: 'merge-offer', ctx: { topic: TP, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: t0 + dt + 50, ev: 'merge-step5', ctx: { topic: TP, corr: c }, relay: 'b1-1' }, { runId: w.rowRunId, t: w.completeEarly ? (w.cutAt ?? 0) + 20 : t0 + dt + 200, ev: 'merge-complete', ctx: { topic: TP, corr: c }, relay: 'b2-1' }];
       const from = w.shortFrom ? A_ID.slice(0, 6) : s10(A_ID);
       return { complete: w.evidenceComplete, problems: w.evidenceComplete ? [] : ['b2-2: observation log not readable'],
         // the FULL ids of the run's rounds, captured before they were cut. With corrAmbiguous two full ids share the 8 hex the logs write.
@@ -69,8 +71,8 @@ export function world(o = {}) {
         rows: !w.rows ? [] : obs(C, 0),
         // one round, a frame each way between the two roots; with roundsDiffer the way back is on ANOTHER round
         // a decision row per frame and, 5 ms later, the route's answer for that emission of that relay
-        faultRows: w.rows ? [{ relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, corrFull: w.corrAmbiguous ? CA : F, topic: TOPIC }, { relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 65, action: 'outcome', result: 'consumed', type: 'pubsub:replayup', topic: TOPIC },
-          { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, corrFull: w.roundsDiffer ? F2 : (w.corrAmbiguous ? CA : F), topic: TOPIC }, { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 125, action: 'outcome', result: 'consumed', type: 'pubsub:replayack', topic: TOPIC }] : [] }; },
+        faultRows: w.rows ? [{ relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 60, action: 'pass', type: 'pubsub:replayup', from, to: s10(B_ID), corr: C, corrFull: w.corrAmbiguous ? CA : F, topic: TP }, { relay: 'b1-1', eid: 1, runId: w.rowRunId, at: t0 + 65, action: 'outcome', result: 'consumed', type: 'pubsub:replayup', topic: TP },
+          { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 120, action: 'pass', type: 'pubsub:replayack', from: s10(B_ID), to: from, corr: w.roundsDiffer ? C2 : C, corrFull: w.roundsDiffer ? F2 : (w.corrAmbiguous ? CA : F), topic: TP }, { relay: 'b2-1', eid: 7, runId: w.rowRunId, at: t0 + 125, action: 'outcome', result: 'consumed', type: 'pubsub:replayack', topic: TP }] : [] }; },
     reconcile: async (run, expected) => { call('reconcile'); w.expected = expected; return w.reconcile ?? { exactUnion: w.reconcileOk, unionSource: 'winner', freshReplayFull: w.reconcileOk, readerHeldRoot: false, rootsDuringReplay: 1, rootsAfterReader: 1, ...GOOD_READER }; },
     betweenRuns: async () => { w.log.push('betweenRuns'); return w.betweenProblem ?? null; },
   };
