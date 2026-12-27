@@ -883,3 +883,8 @@ failures both ends stop at `pc:connecting > ice:checking` and are still `checkin
 
 What this does NOT separate: the library (libdatachannel and its ICE agent, as node-datachannel packages it) from this
 machine (a UDP check from the wifi address to itself). It was measured on one Mac, on wifi, at 1-minute load 6.5 to 12.8.
+
+The same bare capture with a 30 s window (08:04Z to 08:18Z, 1,800 attempts, file `bare-connect-20261227-0807Z-30s.jsonl`):
+23 never opened. Every one of the 1,777 passes opened inside 75 ms; none opened between 75 ms and 30 s. A stuck check
+does not recover by waiting, and after 30 s the stuck ends still report `checking`, not `failed`. A first connection on
+this machine either opens at once or needs a new attempt.
