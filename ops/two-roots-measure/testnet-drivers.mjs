@@ -93,3 +93,51 @@ export async function betweenRunsCheck({ ping }) {
 export function countRebindsInHold(linkRows, holdFrom, holdTo) {
   return linkRows.filter((r) => r.action === 'cut' && r.via === 'bind' && Number.isFinite(r.at) && r.at >= holdFrom && r.at <= holdTo).length;
 }
+
+/**
+ * DRIVER 4, makeCensus: the controller's `roots`, `separated` and `edgeRestored`, read from the six relays' own dumps.
+ * READ ONLY. dump(name) -> { nodeId, peers: [{ nodeId }], roles: [{ topic, isRoot | nature }] }, and may throw.
+ * roster: [{ name, id, side }], the run's one frozen roster.
+ *
+ * EVERY ANSWER NEEDS ALL SIX. A dump that cannot be read, has no peer list or no role list, or names another node id
+ * than the roster's (the process was restarted) makes the answer UNKNOWN, and unknown is thrown, never returned as
+ * "no root" or "separated". An error names the slot and never an id.
+ *   roots()        -> [{ id, side, name }]: the members whose dump holds a ROOT role of this topic.
+ *   separated()    -> true only when NO member lists a member of the other side as a peer (one-sided counts as an edge).
+ *   edgeRestored() -> true when some A-B pair is listed by BOTH of its ends.
+ *   counts()       -> what the last read counted: { read, roots, crossListings, mutualCrossEdges }.
+ * NOT built here: `expectedRoot`. The sheet's item 13 does not say how the expected root is computed.
+ */
+export function makeCensus({ roster, topicPrefix, dump }) {
+  if (!Array.isArray(roster) || !roster.length || roster.some((r) => typeof r?.name !== 'string' || typeof r?.id !== 'string' || (r.side !== 'A' && r.side !== 'B'))) throw new Error('makeCensus: the roster must name every member\'s slot, id and side');
+  if (new Set(roster.map((r) => r.id)).size !== roster.length) throw new Error('makeCensus: two roster members share an id');
+  const topic = String(topicPrefix ?? '').slice(0, 12).toLowerCase();
+  if (!/^[0-9a-f]{12}$/.test(topic)) throw new Error('makeCensus: the topic prefix must be 12 hex');
+  const sideOf = new Map(roster.map((r) => [r.id, r.side]));
+  let last = null;
+  const read = async () => {
+    const seen = [];
+    for (const m of roster) {
+      let d; try { d = await dump(m.name); } catch (e) { throw new Error(`census unknown: ${m.name} could not be read (${String(e?.code || e?.message || e).slice(0, 60)})`); }
+      if (!d || typeof d !== 'object') throw new Error(`census unknown: ${m.name} gave no dump`);
+      if (d.nodeId !== m.id) throw new Error(`census unknown: ${m.name} is not the roster's node (restarted, or another process answered)`);
+      if (!Array.isArray(d.peers)) throw new Error(`census unknown: ${m.name} gave no peer list`);
+      if (!Array.isArray(d.roles)) throw new Error(`census unknown: ${m.name} gave no role list`);
+      const isRoot = d.roles.some((ro) => String(ro?.topic ?? '').toLowerCase().startsWith(topic) && (ro.isRoot === true || String(ro.nature ?? '').toLowerCase().startsWith('root')));
+      const cross = new Set(d.peers.map((p) => p?.nodeId).filter((id) => sideOf.has(id) && sideOf.get(id) !== m.side));
+      seen.push({ m, isRoot, cross });
+    }
+    const lists = (a, b) => seen.find((s) => s.m.id === a)?.cross.has(b) === true;
+    let crossListings = 0, mutualCrossEdges = 0;
+    for (const s of seen) { crossListings += s.cross.size; if (s.m.side === 'A') for (const b of s.cross) if (lists(b, s.m.id)) mutualCrossEdges++; }
+    const roots = seen.filter((s) => s.isRoot).map((s) => ({ id: s.m.id, side: s.m.side, name: s.m.name }));
+    last = { read: seen.length, roots: roots.length, crossListings, mutualCrossEdges };
+    return { roots, crossListings, mutualCrossEdges };
+  };
+  return {
+    roots: async () => (await read()).roots,
+    separated: async () => (await read()).crossListings === 0,
+    edgeRestored: async () => (await read()).mutualCrossEdges > 0,
+    counts: () => (last ? { ...last } : null),
+  };
+}

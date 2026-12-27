@@ -617,3 +617,15 @@ from the real writers. The reader has been run on no file a relay wrote.
 row over the slot (`{ relay: slot, ...r }`); the guard before it has already refused any row naming another slot, so
 no input tells the two apart. One mutant first scored as surviving had a syntax error and never ran: the scoring now
 counts a suite that prints no result line as broken, not as green.
+
+## The root census (`testnet-drivers.mjs` `makeCensus`)
+
+The controller's `roots`, `separated` and `edgeRestored`, read from the six relays' own dumps. Read only; `dump(name)` is
+handed in. Every answer needs all six dumps: one that cannot be read, lacks its peer list or role list, or names another
+node id than the roster's makes the answer unknown, and unknown is THROWN. It is never returned as "no root" or
+"separated". `separated` is true only with no listing across the two sides, a one-sided listing included. `edgeRestored`
+needs one pair listed by both ends. `counts()` gives what the last read counted.
+
+NOT built: `expectedRoot` (the sheet's item 13 does not say how the expected root is computed), and whatever fetches a
+real relay's dump. `test-census.mjs`: 6 checks on fakes. 18 mutants, 18 caught, after one case was added for a listing
+unreturned from side A.
