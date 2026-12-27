@@ -816,3 +816,31 @@ THE GLUE'S HEARTBEAT DUTY, not built: whatever runs the controller on the six re
 `controller-heartbeat.json` as `{ runId, at, n }`, with `n` rising, at least every 10 s while the controller makes
 progress. The watchdog reads a change of content, not the stamp. A controller with no latch driver is not refused: in a
 gated run that should become a preflight requirement, with the watchdog itself.
+
+## The cold-connection capture (`cold-connect.mjs`, `cold-connect-run.mjs`)
+
+A PRECONDITION of a run, never a step of it (Orion 93b02522, Aster 6a11f8ef). `captureAttempt` times ONE first connection
+on a monotonic clock from the dial: connected at each end, the data channel open at each end, one tagged round trip each
+way. Its verdict tells `no-open` from `open-zero-delivery`, `tag-mismatch` and `send-threw`, and keeps every time it has.
+`captureSeries` keeps the first attempt's record; a retry that works never makes a failed first attempt pass.
+`test-cold-connect.mjs`: 5 checks on fakes with a scheduler clock. Mutants NOT yet run.
+
+`cold-connect-run.mjs` is RUN BY HAND, never by the suite: a fresh node process per attempt, two kernel `MeshManager`s
+on real `RTCPeerConnection` (node-datachannel), signalled by direct calls, no bridge, no ICE server, host candidates
+only. It touches no relay. One JSON line per attempt: the capture, the wall time, the 1-minute load, the ORDER of the
+mesh's log event names (no event contents: those can hold addresses).
+
+WHAT IT MEASURED ON THIS MAC, 2026-12-27 07:09Z to 07:14Z, kernel worktree at `7c0c3fc`, 1,803 attempts:
+22 never opened, 1 in 82. All 22 are `no-open` with NO connection reported at either end. 9 of 903 with the peers as
+they are, 13 of 900 with the link cut installed and cutting nothing: the link cut does not cause it. 8 of the 22 had a
+10 s window and 14 a 3 s one; none opened. The passes opened both ends in 14.4 to 76.9 ms, median 17 ms. The 1-minute
+load was 6.4 to 11.1 at the failures and 6.4 to 11.9 at the passes. All 22 share one order of events: after the
+first remote candidate and its own first local candidate, no further ICE state, no `dc-open`. A pass goes on to two
+more ICE states, `pc-state`, `dc-open`.
+
+WHAT THAT DOES AND DOES NOT SHOW. It accounts for the four real-WebRTC test failures of the night as one thing: a first
+(or new) connection of two peers set up this way does not complete about once in 82 tries, and does not recover inside
+10 s. It does NOT show where the fault is: the kernel's negotiation (every attempt, pass or fail, logs `attempt-replaced`
+and `teardown` at the accepting end, because the harness calls `onPeerList` at one end and `onPeerJoined` at the other),
+node-datachannel, or this harness's direct signalling. It says nothing of a connection made through a bridge, of
+browsers, or of production, where a retry exists. It does not explain the in-memory sim's one `no-split`.
