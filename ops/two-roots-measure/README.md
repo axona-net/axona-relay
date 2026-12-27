@@ -693,3 +693,23 @@ least watch and the 0.5 s wait after the reader leaves come from `test-controlle
 
 `test-reader-driver.mjs`: 7 checks on fakes with a manual clock. 31 mutants, 31 caught, after one check was tightened (a
 dead token must leave the reader not even described) and one mutant that changed nothing was rewritten.
+
+## The release watchdog (`release-watchdog.mjs`)
+
+A process of its own that puts both controls back to DISABLED when the controller no longer can: the deadline has passed,
+or the controller's heartbeat file (`controller-heartbeat.json`, `{ runId, at }`) is older than the limit it was given, or
+was never written by then. It restarts nothing and signals nothing. It writes the link control of side A, of side B and
+the frame control, each disabled; a running relay reads its control and releases its own cut. It asks until six of six
+report reading the text IT wrote (by digest: an older "disabled" does not count) or its give-up time passes, and writes
+`watchdog-release.json`. A manifest that is missing or of another run does not stop the write; it is reported.
+A disarm file is obeyed only when all three controls already read disabled, and a control that is gone or does not parse
+is not disabled.
+
+NOT built, and NOT started against anything: nothing writes the controller's heartbeat yet (the glue must, at least as
+often as the stop check); `preflight` still accepts the restart watchdog of `rollback.mjs` and does not ask for this one.
+THREE NUMBERS ARE GIVEN TO IT AND THE SHEET STATES NONE: the deadline, the heartbeat limit, the give-up time. The sheet's
+45 minutes is the restart watchdog's.
+
+`test-release-watchdog.mjs`: 7 checks, six real control readers and six real frame switches on a temp directory, a manual
+clock. 24 mutants: 20 caught by a failing check, 3 by the suite crashing or not ending inside 60 s (the deadline ignored,
+never giving up, the report not written), 1 survived and was closed with check 4b.
