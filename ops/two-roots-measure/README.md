@@ -925,3 +925,19 @@ path the release watchdog reads, n rising from 1; a write that fails is reported
 `decide()`, so the two agree on the file: a beat when due keeps the watchdog waiting, and a stopped heartbeat releases
 90 s after the last change. 14 mutants: 13 caught by a check, one by the suite crashing. NEVER STARTED: the glue that
 starts a run owns it, and that glue is not built.
+
+### R31, and where the not-built list stands (10:50Z, 2026-12-27)
+
+R31: real mode refuses a sheet with no `d.released`, as it refuses one with no `d.baselineMesh`. A real run that cannot
+see the watchdog's release is not started. Red first: `test-controller-r14.mjs` against `aa0b002`.
+
+Of the eight things run sheet v0.12 lists as not built, these now have their local half, on fakes: the mesh read and the
+controller's rule for it (R29), the census on the frozen full topic, the heartbeat writer, the refusal of a run with no
+latch driver (R31), the reader's rank computed by the controller (R30). STILL NOT BUILT: each group's real publish and
+seat; what fetches a real relay's dump, region-roles setting and root epoch; the real reader node and its serving, region
+and mesh read from its own dump; the glue that starts a run and owns the heartbeat; the confinement showing; what writes
+the manifest and the preflight's challenge on six real relays; a record of control changes between two polls.
+
+The bare first-connection capture, all of it: 166 of 12,600 never opened, 1 in 76 (84 of 7,200 before 08:20Z, 82 of
+5,400 from 10:36Z to 10:48Z; the two do not differ by more than chance allows, z 1.71). Three of the eight full suite
+runs since 06:38Z lost a real-WebRTC suite to it.
