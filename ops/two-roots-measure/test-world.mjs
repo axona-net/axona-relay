@@ -43,7 +43,7 @@ export function world(o = {}) {
   const C = 'c1c1c1c1', C2 = 'c2c2c2c2', F = C + 'af'.repeat(12), F2 = C2 + 'af'.repeat(12);
   const d = {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
-    topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TOPIC } : { prefix: TOPIC, full: TOPIC + '0'.repeat(54) }; },
+    topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TOPIC } : { prefix: TOPIC, full: w.fullTopic ?? TOPIC + '0'.repeat(54) }; },
     regionRoles: async () => { call('regionRoles'); return w.regionRoles; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },

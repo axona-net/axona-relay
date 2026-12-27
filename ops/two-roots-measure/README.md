@@ -642,3 +642,35 @@ is thrown with its side and number: it may have landed, so it is never dropped f
 NOT built: the real `publish` and `seat` of each group (a client local to that group's bridge), and so nothing here has
 written to any mesh. `test-write-drivers.mjs`: 6 checks on fakes. 21 mutants, 21 caught; a 22nd was malformed and never
 ran, and is not counted.
+
+## Revision 8 (Aster 2cb5cf19, 1f121db7)
+
+Three rules, each written after its case was seen to fail. `test-controller-r8.mjs`: 9 checks.
+
+**R21, the counts.** `RUN0` states `preload: 28` and `writesPerSide: 1`; with `expectedMessages: 30` they add up. A run whose
+counts do not add up is not started. After the writes the preload's key count and each side's count are checked against
+the run (`rep.countProblems`). `writesPerSide` may be one number or `{ A, B }`. The drivers are handed the run with the
+frozen preflight's `runId`. Seen red: the real write drivers under frozen `RUN0` stopped before the first write.
+
+**R22, one lifecycle per emission.** The rows of one (relay, eid), in their file's order (`seq` from `readEvidence`), are
+one of: pass; delay then release; delay then discard; drop; a delay still waiting. Its decisions agree on type, endpoints
+and round. At most one outcome, after its send, of its type. A hand-over send carries the full round id, well formed,
+whose first 8 hex is its short id. One lifecycle problem anywhere shuts item 8. Seen red: four contradictions each
+cleared (a full id that was another round's, a transport error beside consumed, an outcome of another type, a release
+before its delay).
+
+**R23, the expected root.** `expected-root.mjs` restates the kernel's `RootClaim.claimWins` with no kernel import.
+`test-expected-root.mjs` runs it beside the kernel's own function on 6,000 random pairs: region first when region roles
+are on and the two differ; then the higher of two positive unequal epochs; else the lesser XOR distance to the full topic
+id. The controller freezes the two claims under the cut and predicts ONCE, before the release. A missing epoch, topic id
+or region-roles setting is unproven. An epoch-0 claim is answered by distance and marked unversioned: it opens nothing.
+`rep.claimChanged` says, apart, that the survivor's epoch moved after the freeze. The census carries each root's epoch,
+absent when the role row states none. `d.expectedRoot` is no longer asked; `d.regionRoles` and `topic.full` are.
+
+NOT built: what reads a real relay's region-roles setting and its role epoch (the census takes a dump handed in).
+The prediction is of the two roots read under the cut; a third claimant appearing after the release is outside it.
+
+Mutants, 38 over the three rules: 36 caught. Two survive and change no outcome: without the "states no preload" refusal
+the same run is refused by the sum; and my mutant of "an outcome needs a send" compared against a missing place, which is
+false either way. An older check (r5 check 4) caught my first form of the round-id rule, "the full id begins with the
+short one", which let a 1-character short id through.
