@@ -674,3 +674,22 @@ Mutants, 38 over the three rules: 36 caught. Two survive and change no outcome: 
 the same run is refused by the sum; and my mutant of "an outcome needs a send" compared against a missing place, which is
 false either way. An older check (r5 check 4) caught my first form of the round-id rule, "the full id begins with the
 short one", which let a 1-character short id through.
+
+## The reader's reconciliation (`reader-driver.mjs` `makeReconcile`)
+
+The controller's `reconcile(run, expected, tok)`, built on a reader, a census and a winner's store that are handed in.
+The join is a write: the token is asked immediately before it. A reader that joined ALWAYS leaves, and the driver's
+promise stays open until it has; a reader that will not leave is thrown, with no result beside it. The replay is timed
+against the run's `replayBudgetMs`, the roots are counted at every poll for at least 2.5 s, and they are read again
+0.5 s after the reader left. The union is read from the winner itself: exactly the expected ids, each once.
+
+What is not known is not filled in. A fact the reader does not report is null. A census that cannot answer during the
+replay makes the root count null, not 1. A store that was not read gives `unionSource: 'not-read'`. `fullIds` is true
+only when every expected id and every received id is 64 hex.
+
+NOT built: the real reader (a node at rank 7 that refuses a root, in the region, on a full mesh), what measures those
+four facts on a real mesh, and what reads the winner's stored ids. TWO NUMBERS ARE THE SIM'S, NOT THE SHEET'S: the 2.5 s
+least watch and the 0.5 s wait after the reader leaves come from `test-controller-sim.mjs`. The sheet states neither.
+
+`test-reader-driver.mjs`: 7 checks on fakes with a manual clock. 31 mutants, 31 caught, after one check was tightened (a
+dead token must leave the reader not even described) and one mutant that changed nothing was rewritten.
