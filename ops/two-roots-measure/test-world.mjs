@@ -11,7 +11,7 @@ export const READER = { rank: 7, serves: false, sameRegion: true, fullMesh: true
 // A clean preflight result for the sheet cases.
 export const PRE = { ok: true, problems: [], runId: 'r'.repeat(24), build: 'abc', roster: ROSTER };
 const s10 = (x) => String(x).slice(0, 10);
-export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500, expectedMessages: 3, stopGapMs: 70_000, clockSlackMs: 250, reader: READER };
+export const RUN = { id: '0', kind: 'check', fault: { dropPct: 0, delayMs: 0 }, setupMs: 5_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 120_000, settleMs: 2_000, cleanMs: 5_000, probeMs: 5_000, cleanupMs: 5_000, checkMs: 5000, pollMs: 500, expectedMessages: 3, preload: 1, writesPerSide: 1, stopGapMs: 70_000, clockSlackMs: 250, reader: READER };
 export const CLEANUPS = new Set(['clearControl', 'linkRelease']);
 export const rng = (seed) => { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; };
 
@@ -44,7 +44,7 @@ export function world(o = {}) {
     topic: async () => { call('topic'); return { prefix: TOPIC }; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
-    preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },
+    preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Number.isInteger(run?.preload) ? run.preload : Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },
     linkCut: async () => { w.linkCutEver = true; w.cutAt = T(); w.releasedAt = null; w.wrote = false; call('linkCut'); if (w.cutNack) return { acknowledged: false, problem: 'b2-2 did not apply the cut' }; w.linkCut = true; return { acknowledged: true }; },
     controlCheck: async () => { call('controlCheck'); return w.controlLostAt !== null && T() - w.cutAt >= w.controlLostAt ? { ok: false, problem: 'b1-3 reads its link control as missing' } : { ok: true }; },
     separated: async () => { call('separated'); return !(w.breakAt !== null && T() - w.cutAt >= w.breakAt); },

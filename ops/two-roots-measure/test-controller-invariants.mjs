@@ -70,7 +70,7 @@ const effects = (w) => w.log.filter((n) => n !== 'stopCheck' && !CLEANUPS.has(n)
     && sheet.ended === 'gate' && sheet.runs[0].outcome === 'converged' && sheet.runs.length === 1 && sheet.notRun.join() === '1' && sheet.gateMissing.length >= 4 && each.every(Boolean), JSON.stringify({ full: [full.rep.outcome, full.rep.gate, full.rep.releaseToEdgeMs, full.rep.edgeToRootMs], sheet: [sheet.ended, sheet.gateMissing], each }));
 }
 { // 5 Aster 2: a transient single root; run 5 empty; readback
-  const flap = await one({ flapAtMs: 1000 }), late = await one({ flapAtMs: 4000 }), empty = await one({}, { ...RUN, id: '5', empty: true });
+  const flap = await one({ flapAtMs: 1000 }), late = await one({ flapAtMs: 4000 }), empty = await one({}, { ...RUN, id: '5', empty: true, expectedMessages: 1 });
   const rb = world({}); const sheet = await runSheet({ runs: [{ ...RUN, gate: true, readback: true }, { ...RUN, id: '1' }], wallBudgetMs: 1e12 }, rb.d, { now: rb.now, mono: rb.now, sleep: rb.sleep, pre: PRE, mode: 'sim' });
   check('5 ONE ROOT MUST STAY; RUN 5 IS EMPTY; RUN 0 STANDS ALONE (Aster 2): a second root 1 s after the first single-root sample (inside the settle) or 4 s after (inside the clean interval) makes the run `unstable`, never converged, and its gate fails. The empty run seats a subscriber on each side and NEVER calls the writer; its expected keys are the preload only. A run 0 marked for readback that passes its gate still ends the sheet there: run 1 waits for a new word',
     flap.rep.outcome === 'unstable' && flap.rep.gate.ok === false && late.rep.outcome === 'unstable' && late.rep.stable === false

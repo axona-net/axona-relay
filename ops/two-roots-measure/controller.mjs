@@ -89,7 +89,7 @@ import { HANDOVER_TYPES } from './fault-switch.mjs';
 
 // R13: run 0 of the run sheet, and the sheet's own limits. Real mode runs THIS and refuses anything else.
 const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') freeze(v); return Object.freeze(o); };
-export const RUN0 = freeze({ id: '0', kind: 'check', gate: true, readback: true, fault: { dropPct: 0, delayMs: 0 }, expectedMessages: 30,
+export const RUN0 = freeze({ id: '0', kind: 'check', gate: true, readback: true, fault: { dropPct: 0, delayMs: 0 }, expectedMessages: 30, preload: 28, writesPerSide: 1,
   setupMs: 60_000, cutMs: 60_000, edgeBudgetMs: 600_000, budgetMs: 300_000, settleMs: 30_000, cleanMs: 30_000, probeMs: 60_000, cleanupMs: 30_000,
   callMs: 60_000, checkMs: 5_000, pollMs: 500, stopGapMs: 70_000, clockSlackMs: 250, reader: { rank: 7, serves: false, sameRegion: true, fullMesh: true, replayBudgetMs: 30_000 } });
 export const SHEET0 = freeze({ wallBudgetMs: 1_800_000, cleanupMs: 30_000, betweenMs: 30_000 });
@@ -98,6 +98,8 @@ const canon = (v) => (v === undefined ? 'undefined' : JSON.stringify(v, (k, x) =
 export const baselineDigest = (pre) => createHash('sha256').update(canon({ run: RUN0, sheet: SHEET0, build: pre?.build ?? null, slots: (pre?.roster ?? []).map((r) => `${r.name}:${r.side}`).sort() })).digest('hex');
 
 const isId = (x) => typeof x === 'string' && x.length > 0;
+// The writes a run states for each side: one number for both, or { A, B }. An empty run writes none. null: not stated.
+const writesOf = (run) => { if (run?.empty === true) return { A: 0, B: 0 }; const w = run?.writesPerSide, ok = (n) => Number.isInteger(n) && n >= 1; return ok(w) ? { A: w, B: w } : (w && typeof w === 'object' && ok(w.A) && ok(w.B) ? { A: w.A, B: w.B } : null); };
 const p10 = (x) => String(x).slice(0, 10);
 
 /** What must be true before run 0. Returns { ok, problems, runId }: any problem refuses the sheet. */
@@ -248,6 +250,8 @@ function bounded(promise, ms, hard, what, cap = null) {
 
 /** One run. Never throws. Always returns a report with `outcome`, `cleanup` and `gate`. */
 export async function runOne(run, d, { now = () => Date.now(), mono = () => performance.now(), sleep = realSleep, hard = false, roster = null, runId = null } = {}) {
+  // R21: the drivers are handed the run WITH the run id of the frozen preflight. The run's own constants name none.
+  if (runId !== null && run && run.runId === undefined) run = Object.freeze({ ...run, runId });
   const rep = { id: run.id, kind: run.kind, startedAt: now(), outcome: null, steps: [], suspect: null, evidenceComplete: null };
   let closed = false;                                                  // R6: nothing is written to a report once it is handed back
   const step = (name, extra = {}) => { if (!closed) rep.steps.push({ name, at: now(), ...extra }); };
@@ -286,6 +290,15 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   try {
     if (typeof d.stopCheck !== 'function') throw new Error('no stop driver: a run with nothing that can stop it is not started');
     if (!Number.isFinite(bound) || !(bound > 0)) throw new Error('the run has no finite bound');
+    // R21 (revision 8; Aster 2cb5cf19). A run that states how many messages it expects states where they come from:
+    // `preload` before the cut and `writesPerSide` on each side under it, and the three numbers add up. Checked before
+    // any effect: a run whose own counts disagree is not started.
+    if (Number.isInteger(run.expectedMessages)) {
+      const pl = run.preload, w = writesOf(run);
+      if (!Number.isInteger(pl) || pl < 0) throw new Error('the run states no preload count');
+      if (w === null) throw new Error('the run states no count of writes per side');
+      if (pl + w.A + w.B !== run.expectedMessages) throw new Error(`the run's counts do not add up: preload ${pl} + ${w.A} writes on A + ${w.B} on B is not ${run.expectedMessages}`);
+    }
     const topic = await effect('topic', () => d.topic(run)); rep.topic = topic.prefix;
     frameTouched = true;
     await effect('control written', () => d.setControl({ ...(run.fault || {}), enabled: true, topics: [topic.prefix], syncTrace: true }, tok));
@@ -310,7 +323,13 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     const keysOk = (a) => Array.isArray(a) && a.length >= 1 && a.every(isId);
     const sidesOk = run.empty === true ? true : keysOk(wrote?.keys) && keysOk(wrote?.bySide?.A) && keysOk(wrote?.bySide?.B) && canon([...wrote.bySide.A, ...wrote.bySide.B].sort()) === canon([...wrote.keys].sort());
     rep.expectedCount = new Set(expected).size;
-    rep.writeRosterOk = sidesOk && expected.every(isId) && rep.expectedCount === expected.length && Number.isInteger(run.expectedMessages) && rep.expectedCount === run.expectedMessages;
+    // R21: the ACTUAL counts, each against what the run states. A total that adds up from the wrong parts is not the run.
+    const countProblems = [];
+    if (Number.isInteger(run.preload) && pre.expectedKeys.length !== run.preload) countProblems.push(`the preload returned ${pre.expectedKeys.length} keys, the run states ${run.preload}`);
+    const stated = writesOf(run);
+    if (run.empty !== true && stated !== null) for (const s of ['A', 'B']) { const n = Array.isArray(wrote?.bySide?.[s]) ? wrote.bySide[s].length : 0; if (n !== stated[s]) countProblems.push(`side ${s} wrote ${n}, the run states ${stated[s]}`); }
+    rep.countProblems = countProblems;
+    rep.writeRosterOk = sidesOk && countProblems.length === 0 && expected.every(isId) && rep.expectedCount === expected.length && Number.isInteger(run.expectedMessages) && rep.expectedCount === run.expectedMessages;
     const two = await ask('the two roots', rootsNow);
     rep.rootsUnderCut = two.length; rep.oneRootPerSide = two.length === 2 && new Set(two.map((r) => r.side)).size === 2 && two.every((r) => r.side === 'A' || r.side === 'B');
     rep.rootIdsDistinct = two.length === 2 && two.every((r) => isId(r.id)) && p10(two[0].id) !== p10(two[1].id);
