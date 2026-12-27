@@ -866,3 +866,20 @@ READ in the kernel (`src/transport/web/mesh.js` at `7c0c3fc`), not changed: a ca
 description is queued and flushed after it; one that arrives later is added directly. What is left is below that: the
 ICE connectivity checks of node-datachannel on this machine's host candidates, or something in how the kernel feeds them
 that these event names do not show. That is where the capture stops. It does not say which.
+
+### The bare capture: no kernel (07:52Z to 08:03Z, 2026-12-27)
+
+`bare-connect-run.mjs` makes the same attempt with two `RTCPeerConnection` objects of node-datachannel's polyfill and
+NO Axona code: offer, answer, each candidate handed over in a microtask, a candidate that arrives early queued until the
+remote description is set. It records each candidate as type/protocol/kind of address and never an address.
+
+5,400 attempts, 3 s window, fresh process per attempt: **61 never opened**, 1 in 89, all `no-open`. With the kernel the
+figure was 104 of 9,003, 1 in 87. The kernel is not the cause.
+
+In every attempt, pass or fail, each end gathered ONE candidate, `host/udp/private` (this Mac's LAN address; no
+loopback candidate is offered), added the other's one candidate with no error, and finished gathering. In 60 of the 61
+failures both ends stop at `pc:connecting > ice:checking` and are still `checking` 3 s later. A pass reaches
+`ice:connected` in 11 to 76 ms. The other failure reached `ice:connected` at both ends and one end then closed.
+
+What this does NOT separate: the library (libdatachannel and its ICE agent, as node-datachannel packages it) from this
+machine (a UDP check from the wifi address to itself). It was measured on one Mac, on wifi, at 1-minute load 6.5 to 12.8.
