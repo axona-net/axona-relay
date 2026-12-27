@@ -963,3 +963,28 @@ way: ICE went on to its later states at both ends inside 10 ms, then the offerin
 mesh tore it down. That is the shape seen twice in 12,600 unbound bare attempts ("ice connected at both ends, then one
 end closed"). Three sightings in about 29,000 attempts of all kinds. It is a second, rarer failure, it is not the stuck
 check, and this capture does not say what it is.
+
+## The loopback check, and one reading of the release latch (revisions 20 and 21)
+
+**Revision 20.** The three suites that open real peer connections (`test-link-cut`, `test-link-cut-control`,
+`test-link-cut-peers`) bind their test peers to 127.0.0.1. On this Mac's LAN-address candidate about 1 first
+connection in 76 never opens; bound to loopback, none of 5,400 bare attempts stuck. The bind is checked, not trusted:
+`loopback-candidates.mjs` keeps every local candidate the kernel's mesh logs and each suite's last check fails unless
+every one is host / udp / 127.0.0.1 at every end. There is no retry. The capture runners (`cold-connect-run.mjs`,
+`bare-connect-run.mjs`) stay unbound unless asked, so the LAN-address figures can be reproduced beside these.
+This says nothing about the relays of a run: they stay on their default address.
+
+**Revision 21 (R32).** The release marker has ONE reader, `readLatch` in `run-files.mjs`, with three answers.
+`absent` only when the read fails with ENOENT. `released` when the file parses to a record with a run id.
+`unreadable` for everything else: another read error, text that does not parse, a parsed value that is not a release
+record. Only `absent` lets `linkCut` or `setControl` write an enabled control. `linkRelease` and `clearControl` never
+ask: a disable is always allowed. The latch driver answers `false` only for `absent` and does not throw.
+
+The controller asks the latch before the first effect (the topic) and before every call marked as a write: the frame
+control, the preload, the cut, the writes on each side, the release, the control removal, the reader's join. It still
+asks with every look at the controls and once after the clean-up. A latch that throws or does not answer inside the
+time one call has closes the run as `watchdog-released` with "could not be read". The read of the mesh before the cut
+is bounded the same way and ends as `no-mesh`. A run whose own bound passes while the latch is being asked is still a
+`deadline`.
+
+NOT covered: the heartbeat writer is still not started by anything, and no watchdog process is wired to a run.

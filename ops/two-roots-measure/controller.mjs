@@ -270,7 +270,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   const guard = async () => { if (stopped) throw new Stop(stopped); const at = mono(), g = at - lastStop; if (g > maxStopGap) maxStopGap = g; lastStop = at; const s = await one('the stop check', () => d.stopCheck()); const own = mono() - at; if (own > maxStopGap) maxStopGap = own;   // from one REQUEST to the next, the check's own time included
     if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
   // EVERY driver call of the measurement goes through here: a stop is asked first, and the bound is read after.
-  const ask = async (what, fn, writes = false) => { await guard(); due(what); const out = await one(what, fn, writes); due(what); return out; };
+  const ask = async (what, fn, writes = false) => { await guard(); if (writes) await latch(); due(what); const out = await one(what, fn, writes); due(what); return out; };
   const member = (id) => (Array.isArray(roster) ? roster.find((r) => r.id === id) ?? null : null);
   const unshort = (short) => { if (!Array.isArray(roster) || !isId(short) || short.length < 10) return null; const m = roster.filter((r) => r.id.startsWith(short)); return m.length === 1 ? m[0].id : null; };   // R12
   const removeControl = async () => { const c = await ask('the control removal', () => d.clearControl(), true); if (c?.acknowledged !== true) throw new Error('frame control removal not acknowledged: ' + (c?.problem ?? 'no acknowledgement')); frameTouched = false; rep.controlRemovedAt = now(); step('control removed'); };
@@ -292,7 +292,18 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   // every look at the controls, through the cut hold, and once more after the clean-up. A latch that cannot be read at the end
   // closes the measurement too.
   class Released extends Error {}
-  const latch = async () => { if (typeof d.released !== 'function') return; const r = await d.released(run); if (r) throw new Released(typeof r === 'string' ? r : (typeof r?.why === 'string' ? r.why : 'the release watchdog released this run')); };
+  // R32 (revision 21; Aster 05380195). ONE READING OF THE LATCH, EVERYWHERE. Only an answer of "not released" lets the
+  // measurement go on. A latch that throws, or does not answer inside the time one call has, CLOSES it: unknown is not
+  // "not released". It is asked before the first effect and before every call that writes (`ask` below), as well as with
+  // every look at the controls. The clean-up never asks it: a disable is always allowed.
+  const latch = async () => {
+    if (typeof d.released !== 'function') return;
+    let r;
+    try { r = await one('the release latch', () => d.released(run)); }
+    catch (e) { if (e instanceof Deadline && e.cap === null) throw e;   // the RUN's bound passed while the latch was being asked: that is a deadline, and the last look after the clean-up asks again
+      throw new Released(`the release latch could not be read (${e instanceof Deadline ? 'it did not answer in time' : String(e?.message || e).slice(0, 60)})`); }
+    if (r) throw new Released(typeof r === 'string' ? r : (typeof r?.why === 'string' ? r.why : 'the release watchdog released this run'));
+  };
   // R16: with a roster, EVERY snapshot is checked. A root that is not one of the six on its own side ends the run.
   // R26 (revision 9): once the two claims are frozen, EVERY reading of the roots is compared with them. An epoch that differs
   // from the frozen one latches `changed`; a frozen claimant read with no epoch latches `unknown`. Neither is ever cleared.
@@ -327,7 +338,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // not open does not open by waiting, and a run on a mesh with a hole in it measures something else. Unknown is not meshed.
     if (typeof d.baselineMesh === 'function') {
       let m = null, why = null;
-      try { m = await d.baselineMesh(run); } catch (e) { why = `the mesh before the cut could not be read (${String(e?.message || e).slice(0, 120)})`; }
+      try { m = await one('the mesh before the cut', () => d.baselineMesh(run)); } catch (e) { why = `the mesh before the cut could not be read (${e instanceof Deadline ? 'it did not answer in time' : String(e?.message || e).slice(0, 120)})`; }
       if (why === null) {
         const want = Array.isArray(roster) ? roster.filter((x) => x.side === 'A').length * roster.filter((x) => x.side === 'B').length : null;
         const slots = (a) => (Array.isArray(a) ? a.map((x) => String(x)).join(' and ') : '?');
@@ -582,7 +593,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     rep.withinBound = rep.outcome !== 'deadline' && rep.priorOutcome !== 'deadline' && rep.elapsedMs <= bound;
     rep.usable = rep.evidenceComplete === true && rep.suspect === false && rep.cleanup.ok && rep.withinBound;   // may its figures be quoted at all
     // R28: the last look at the latch, after the clean-up and before the gate.
-    if (typeof d.released === 'function' && rep.outcome !== 'watchdog-released') { let r = null; try { r = await d.released(run); } catch (e) { r = `the release latch could not be read (${String(e?.message || e).slice(0, 60)})`; }
+    if (typeof d.released === 'function' && rep.outcome !== 'watchdog-released') { let r = null; const lms = Math.max(1, Math.min(callMs, run.cleanupMs ?? 30_000)), tl = mono(); try { r = await bounded(Promise.resolve().then(() => d.released(run)), lms, hard, 'the release latch'); if (!r && mono() - tl > lms) r = 'the release latch could not be read (it answered late)'; } catch (e) { r = `the release latch could not be read (${e instanceof Deadline ? 'it did not answer in time' : String(e?.message || e).slice(0, 60)})`; }
       if (r) { rep.priorOutcome = rep.outcome; rep.outcome = 'watchdog-released'; rep.watchdog = typeof r === 'string' ? r : (typeof r?.why === 'string' ? r.why : 'the release watchdog released this run'); } }
     rep.gate = gateOf(rep);
     rep.endedAt = now();
