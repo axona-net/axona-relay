@@ -47,6 +47,7 @@ export function world(o = {}) {
     stopCheck: async () => { calls++; w.log.push('stopCheck'); if (w.stopNow || (w.stopAtCall !== null && calls >= w.stopAtCall)) { if (w.stoppedAt === null) w.stoppedAt = w.log.length; return 'a testnet relay process exited'; } return null; },
     topic: async () => { call('topic'); return w.noFullTopic ? { prefix: TP } : { prefix: TP, full: w.fullTopic ?? TP + '0'.repeat(54) }; },
     regionRoles: async () => { call('regionRoles'); return w.regionRoles; },
+    baselineMesh: async () => { call('baselineMesh'); return w.mesh ?? { crossPairs: 9, mutual: 9, missing: [], oneSided: [], complete: true }; },
     setControl: async () => { w.frameOn = true; call('setControl'); },
     clearControl: async () => { w.log.push('clearControl'); if (w.clearThrows) throw new Error('control file not removable'); if (w.clearNack) return { acknowledged: false, problem: 'b1-3 still reads the control' }; w.frameOn = false; return { acknowledged: true }; },
     preload: async (run) => { call('preload'); return { expectedKeys: Array.from({ length: Number.isInteger(run?.preload) ? run.preload : Math.max(1, (run?.expectedMessages ?? 3) - 2) }, (_, i) => 'r:' + i) }; },

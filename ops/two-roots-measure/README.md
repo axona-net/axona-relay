@@ -897,3 +897,12 @@ the beginning of the full id. Before, a row matched on 12 hex, and a root of ano
 (red first: `test-census.mjs` check 8). `baselineMesh()` answers precondition 10 of the run sheet: every pair across the
 two groups, by slot, listed by both ends, by one, or by neither; complete only at nine of nine. NOT built: the
 controller asking for it at preflight, and what fetches a real relay's dump.
+
+### R29: the mesh before the cut
+
+The controller asks `d.baselineMesh(run)` after the topic is frozen and BEFORE the first control is written. It counts
+for itself: the pairs must be the roster's (three by three is nine), every one listed from both ends, and the answer must
+say complete. Anything else, a census that throws as unknown included, ends the run as `no-mesh` with the pairs named by
+slot, and nothing is written, preloaded or cut. Real mode refuses a sheet with no such driver. Red first:
+`test-controller-r12.mjs` against `282fb96`, where a mesh of 7 pairs of 9 converged and cleared. 12 mutants: 11 caught,
+and one of mine that only asks a second time and changes no outcome.

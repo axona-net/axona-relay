@@ -322,6 +322,23 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       if (!tFull.startsWith(tPrefix)) throw new Error('the full topic id does not begin with the topic prefix: they are two topics');
     }
     const topic = Object.freeze({ prefix: tPrefix ?? topic0.prefix, full: tFull ?? undefined }); rep.topic = topic.prefix;
+    // R29 (run sheet v0.12, precondition 10). THE MESH BEFORE THE CUT. Every pair across the two groups is listed from both
+    // ends, counted here against the roster, or the run ends as no-mesh with nothing written: a first connection that did
+    // not open does not open by waiting, and a run on a mesh with a hole in it measures something else. Unknown is not meshed.
+    if (typeof d.baselineMesh === 'function') {
+      let m = null, why = null;
+      try { m = await d.baselineMesh(run); } catch (e) { why = `the mesh before the cut could not be read (${String(e?.message || e).slice(0, 120)})`; }
+      if (why === null) {
+        const want = Array.isArray(roster) ? roster.filter((x) => x.side === 'A').length * roster.filter((x) => x.side === 'B').length : null;
+        const slots = (a) => (Array.isArray(a) ? a.map((x) => String(x)).join(' and ') : '?');
+        if (!m || typeof m !== 'object' || !Number.isInteger(m.crossPairs) || !Number.isInteger(m.mutual)) why = 'the mesh before the cut gave no count of pairs';
+        else if (want !== null && m.crossPairs !== want) why = `the mesh before the cut counted ${m.crossPairs} pairs, the roster has ${want}`;
+        else if (m.crossPairs < 1 || m.mutual !== m.crossPairs || m.complete !== true) why = `the mesh before the cut has ${m.mutual} of ${m.crossPairs} pairs listed from both ends${m.complete === true || m.mutual !== m.crossPairs ? '' : ' and does not say it is complete'}`
+          + (Array.isArray(m.missing) && m.missing.length ? `; listed by neither end: ${m.missing.map(slots).join(', ')}` : '') + (Array.isArray(m.oneSided) && m.oneSided.length ? `; one-sided: ${m.oneSided.map((o) => `${slots(o?.pair)} (${String(o?.notListedBy ?? '?')} does not list)`).join(', ')}` : '');
+      }
+      if (why !== null) { rep.outcome = 'no-mesh'; rep.meshProblem = why; return rep; }
+      rep.meshBefore = { crossPairs: m.crossPairs, mutual: m.mutual }; step('mesh before the cut', rep.meshBefore);
+    }
     frameTouched = true;
     await effect('control written', () => d.setControl({ ...(run.fault || {}), enabled: true, topics: [topic.prefix], syncTrace: true }, tok));
     const pre = await effect('preloaded', () => d.preload(run, tok));
@@ -555,7 +572,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   }
 }
 
-const ENDS_SHEET = new Set(['stopped', 'error', 'separation-broken', 'cleanup-failed', 'release-unverified', 'deadline', 'foreign-root', 'cut-unverified', 'control-lost']);
+const ENDS_SHEET = new Set(['stopped', 'error', 'separation-broken', 'cleanup-failed', 'release-unverified', 'deadline', 'foreign-root', 'cut-unverified', 'control-lost', 'no-mesh']);
 
 /**
  * The whole sheet. Refuses without a clean preflight.
@@ -588,6 +605,7 @@ export async function runSheet(sheet, d, { now = () => Date.now(), mono = () => 
     if (!isId(pre.build)) p.push('the preflight names no build');
     if (sheet.approval && sheet.approval.baseline !== baselineDigest(pre)) p.push('the approval is not of this baseline, build and six slots');
     if (typeof d.controlCheck !== 'function') p.push('no check of the controls during the hold is wired');
+    if (typeof d.baselineMesh !== 'function') p.push('no read of the mesh before the cut is wired');
     if (p.length) return refuse(p);
   }
   // R15: from here real mode reads its own constants and a frozen copy of the roster. The caller's sheet and preflight are not read again.
