@@ -116,6 +116,7 @@ async function faultAcked(L, io, { w, runId, timeoutMs, pollMs = 250 }) {
 }
 
 /**
+ * NOT FOR A RUN'S EVIDENCE (Aster 2cb5cf19): this collects by topic whatever the row's run or slot. readEvidence binds both.
  * The FULL round ids of the run, read from the six fault logs (`corrFull`, written by the frame switch before it cuts an id
  * to 8 hex). Only rows of the run's topic. Returns { fullRounds, problems }: a log that cannot be read is a named problem.
  */
@@ -150,13 +151,13 @@ export function readEvidence(L, io, { runId, topicPrefix, from = -Infinity, to =
   // one file into parsed lines; every way a line is refused is counted under its own word, and reported once per file
   const lines = (slot, path, what, keep) => {
     let text; try { text = io.read(path); } catch { problems.push(`${slot}: ${what} not readable`); return; }
-    const n = { parse: 0, shape: 0, noRun: 0, otherRun: 0, otherSlot: 0 };
-    for (const line of String(text).split('\n')) { if (!line.trim()) continue; let r; try { r = JSON.parse(line); } catch { n.parse++; continue; }
+    const n = { parse: 0, shape: 0, noRun: 0, otherRun: 0, otherSlot: 0 }; let seq = 0;
+    for (const line of String(text).split('\n')) { if (!line.trim()) continue; seq++; let r; try { r = JSON.parse(line); } catch { n.parse++; continue; }
       if (!r || typeof r !== 'object' || Array.isArray(r)) { n.shape++; continue; }
       if (typeof r.runId !== 'string' || !r.runId) { n.noRun++; continue; }
       if (r.runId !== runId) { n.otherRun++; continue; }
       if ('relay' in r && r.relay !== slot) { n.otherSlot++; continue; }
-      if (!keep(r)) n.shape++; }
+      if (!keep(r, seq)) n.shape++; }
     if (n.parse) problems.push(`${slot}: ${n.parse} line(s) of the ${what} did not parse`);
     if (n.shape) problems.push(`${slot}: ${n.shape} row(s) of the ${what} are not rows of that log`);
     if (n.noRun) problems.push(`${slot}: ${n.noRun} row(s) of the ${what} name no run`);
@@ -168,7 +169,7 @@ export function readEvidence(L, io, { runId, topicPrefix, from = -Infinity, to =
     lines(slot, L.obsLog(slot), 'observation log', (r) => { if (!Number.isFinite(r.obsAt) || typeof r.ev !== 'string') return false; if (inRun(r.obsAt)) { rows.push({ t: r.obsAt, ev: r.ev.replace(/^pubsub:/, ''), ctx: r.ctx ?? {}, relay: slot, runId: r.runId, obs: true }); obsRows++; } return true; });
     sources[slot] = obsRows ? 'obs' : 'none';
     if (!obsRows) problems.push(`${slot}: no observation rows of this run`);
-    lines(slot, L.faultLog(slot), 'frame log', (r) => { if (!Number.isFinite(r.at) || typeof r.action !== 'string') return false; if (inRun(r.at)) { faultRows.push({ ...r, relay: slot }); if (typeof r.corrFull === 'string' && r.corrFull && String(r.topic || '').startsWith(topic)) fulls.add(r.corrFull); } return true; });
+    lines(slot, L.faultLog(slot), 'frame log', (r, seq) => { if (!Number.isFinite(r.at) || typeof r.action !== 'string') return false; if (inRun(r.at)) { faultRows.push({ ...r, relay: slot, seq }); if (typeof r.corrFull === 'string' && r.corrFull && String(r.topic || '').startsWith(topic)) fulls.add(r.corrFull); } return true; });
     lines(slot, L.linkLog(slot), 'link log', (r) => { if (!Number.isFinite(r.at)) return false; if (inRun(r.at)) linkRows.push({ ...r, relay: slot }); return true; });
   }
   let fullRounds = [...fulls];

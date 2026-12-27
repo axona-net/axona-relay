@@ -60,7 +60,7 @@ console.log('test-controller-r6: the cases returned on revision 5');
   const otherShort = await rows((e) => { for (const r of e.faultRows) r.corr = 'ffffffff'; });
   const nonhex = await rows((e) => { e.fullRounds = ['nonhex!!' + 'af'.repeat(12)]; for (const r of e.faultRows) r.corr = 'nonhex!!'; for (const o of e.rows) o.ctx.corr = 'nonhex!!'; });
   const fullOnBoth = await rows((e) => { for (const r of e.faultRows) r.corr = F; for (const o of e.rows) o.ctx.corr = F; });
-  const dated = await rows((e) => { e.fullRounds = [F + '-lx2k9a0', e.fullRounds[1]]; });
+  const dated = await rows((e) => { e.fullRounds = [F + '-lx2k9a0', e.fullRounds[1]]; for (const r of e.faultRows) if (r.corrFull === F) r.corrFull = F + '-lx2k9a0'; });
   check('E [A] A ROUND IS NAMED BY ITS FULL ID, AND THE SHORT FORM IS DERIVED, NOT TAKEN ON TRUST: with 8-hex ids on both logs and the run holding the one 32-hex id that begins with them, the item opens and the round is reported by its full id. It opens the same when both logs carry the full id, and when the full id is a dated one. Shut: a second full id sharing the 8 hex, no full ids, a "full" id of 8 hex or of 31, frame rows whose 8 hex begin no full id of the run, and an id that is not hex on both streams with a matching "full" id',
     ok.out.clearance.ok === true && ok.r.twoWayRound === F && fullOnBoth.out.clearance.ok === true && dated.out.clearance.ok === true && dated.r.twoWayRound === F + '-lx2k9a0'
     && [twin, none, shortOnly, hex31, otherShort, nonhex].every((x) => shut(x, 'both directions')), J([ok.r.twoWayRound, fullOnBoth.out.clearance.ok, dated.r.twoWayRound, [twin, none, shortOnly, hex31, otherShort, nonhex].map((x) => [x.r.twoWayFrames, x.r.twoWayWindow.fullRounds, x.r.twoWayWindow.spans])]));

@@ -37,5 +37,31 @@ console.log('test-controller-r8: the cases returned on revision 7 with its drive
   check('A3 [A] A RUN WHOSE COUNTS DO NOT ADD UP IS NOT STARTED: 28 + 2 x 2 against 30, a run that states no preload, and a run of no writes each end as an error naming the counts, with no control written, nothing preloaded and nothing cut',
     [b1, b2, b3].every((y) => y.r.outcome === 'error' && /count|preload|writes/.test(String(y.r.error ?? '')) && !y.calls.some((c) => ['setControl', 'preload', 'linkCut', 'writeEachSide'].includes(c))), J([b1, b2, b3].map((y) => [y.r.outcome, y.r.error ?? null, y.calls])));
 }
+{ // B: evidence that contradicts itself does not clear (finding 2)
+  const real = async (mut = null) => { const x = world({}); if (mut) { const ev = x.d.evidence; x.d.evidence = async (r) => { const e = await ev(r); mut(e, x.w); return e; }; } const out = await runSheet({ runs: [{ ...RUN0 }], ...SHEET0, approval: APPROVAL }, x.d, { now: x.now, mono: x.now, sleep: x.sleep, pre: PRE }); return { out, r: out.runs[0] }; };
+  const shut = (y) => y.out.clearance.ok === false && y.r.gate.missing.some((m) => m.includes('both directions')) && y.r.twoWayWindow.lifecycleProblems >= 1;
+  const pass = (e, relay) => e.faultRows.find((r) => r.action === 'pass' && r.relay === relay), outc = (e, relay) => e.faultRows.find((r) => r.action === 'outcome' && r.relay === relay);
+  const ok = await real();
+  const OTHER = 'd4d4d4d4' + '7e'.repeat(12);
+  // Aster's four
+  const swapped = await real((e) => { pass(e, 'b1-1').corrFull = OTHER; e.fullRounds = [...e.fullRounds, OTHER]; });
+  const twoOutcomes = await real((e) => { const o = outc(e, 'b1-1'); e.faultRows.push({ ...o, at: o.at + 1, result: 'transport-error' }); });
+  const typeChanged = await real((e) => { outc(e, 'b2-1').type = 'pubsub:replayup'; });
+  const releaseFirst = await real((e) => { const p = pass(e, 'b1-1'); e.faultRows.push({ ...p, eid: 900, action: 'release', at: p.at + 1, delayMs: 5 }, { ...p, eid: 900, action: 'delay', at: p.at + 2 }); });
+  check('B1 [A] FOUR CONTRADICTIONS, EACH SHUT: the clean pair clears with no lifecycle problem. Shut, each alone: a pass whose full round id is another well-formed id than its short one begins; a transport-error outcome beside the consumed one for the same relay and emission; an outcome whose frame type is not its decision\'s; a release written before its delay',
+    ok.out.clearance.ok === true && ok.r.twoWayWindow.lifecycleProblems === 0 && [swapped, twoOutcomes, typeChanged, releaseFirst].every(shut), J([ok.out.clearance.ok, ok.r.twoWayWindow.lifecycleProblems, [swapped, twoOutcomes, typeChanged, releaseFirst].map((y) => [y.out.clearance.ok, y.r.twoWayFrames, y.r.twoWayWindow.lifecycleProblems ?? 'unsaid'])]));
+  // the rest of the rule
+  const noFull = await real((e) => { delete pass(e, 'b2-1').corrFull; });
+  const badFull = await real((e) => { pass(e, 'b2-1').corrFull = pass(e, 'b2-1').corrFull.slice(0, 31); });
+  const twoDecisions = await real((e) => { const p = pass(e, 'b1-1'); e.faultRows.push({ ...p, action: 'drop', at: p.at + 1 }); });
+  const outcomeFirst = await real((e) => { const p = pass(e, 'b1-1'), o = outc(e, 'b1-1'); o.at = p.at - 5; e.faultRows.sort((a, b) => a.at - b.at); });
+  const endpointsDiffer = await real((e) => { const p = pass(e, 'b1-1'); e.faultRows.push({ ...p, action: 'delay', at: p.at - 2, to: p.from }, { ...p, action: 'release', at: p.at - 1 }); e.faultRows = e.faultRows.filter((r) => r !== p); e.faultRows.sort((a, b) => a.at - b.at); });
+  const outcomeOfDiscard = await real((e) => { const p = pass(e, 'b1-1'); e.faultRows.push({ ...p, eid: 901, action: 'delay', at: p.at + 1 }, { ...p, eid: 901, action: 'discard', at: p.at + 2 }, { relay: 'b1-1', eid: 901, runId: p.runId, at: p.at + 3, action: 'outcome', result: 'consumed', type: p.type, topic: p.topic }); });
+  check('B2 [A] ONE LIFECYCLE PER EMISSION, IN ITS FILE\'S ORDER: shut, each alone: a hand-over pass with no full round id; one whose full id is 31 hex; a pass AND a drop for one emission; an outcome written before its pass; a delay and a release of one emission that name different endpoints; an outcome for an emission that was discarded',
+    [noFull, badFull, twoDecisions, outcomeFirst, endpointsDiffer, outcomeOfDiscard].every(shut), J([noFull, badFull, twoDecisions, outcomeFirst, endpointsDiffer, outcomeOfDiscard].map((y) => [y.out.clearance.ok, y.r.twoWayFrames, y.r.twoWayWindow.lifecycleProblems ?? 'unsaid'])));
+  // what must still clear: a delayed frame released and taken, and a clean discard beside the pair
+  const delayed = await real((e) => { const p = pass(e, 'b1-1'), o = outc(e, 'b1-1'); e.faultRows.push({ ...p, action: 'delay', at: p.at - 3 }); p.action = 'release'; p.delayMs = 3; e.faultRows.sort((a, b) => a.at - b.at); });
+  check('B3 [A] A TRUE LIFECYCLE STILL CLEARS: a frame delayed, released and reported taken counts as the frame of its direction', delayed.out.clearance.ok === true && delayed.r.twoWayWindow.lifecycleProblems === 0 && delayed.r.twoWayWindow.queueProblems === 0, J([delayed.out.clearance, delayed.r.twoWayWindow]));
+}
 console.log(`\ntest-controller-r8: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

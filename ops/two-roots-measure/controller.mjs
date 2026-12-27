@@ -414,14 +414,34 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
     // THE QUEUE, by emission and not by count: every delay has exactly one end (a release or a discard) and every end has its delay.
     const by = new Map(); for (const r of fault) { if (!['delay', 'release', 'discard'].includes(r.action)) continue; const k = Number.isInteger(r.eid) ? key(r) : `?${by.size}`; const e = by.get(k) ?? { delay: 0, end: 0 }; if (r.action === 'delay') e.delay++; else e.end++; by.set(k, e); }
     const queueProblems = [...by.values()].filter((e) => e.delay !== 1 || e.end !== 1).length;
-    const sent = fault.filter((r) => r.corr && r.sync !== true && (r.action === 'pass' || r.action === 'release') && HANDOVER_TYPES.includes(r.type) && Number.isInteger(r.eid) && taken.has(key(r)));
+    // R22 (revision 8; Aster 2cb5cf19 finding 2). ONE LIFECYCLE PER EMISSION. The rows of one (relay, eid) are read in
+    // their file's own order (`seq` from the reader; the order given, without it) and must be ONE of: pass; delay then
+    // release; delay then discard; drop; a delay still waiting. Its decisions agree on type, endpoints and round. It has at
+    // most one outcome, after its send, of the send's type; a discarded or dropped emission has none. A hand-over pass or
+    // release carries the FULL round id, well formed, and its short id is that id's first 8 hex (or the full id itself). An emission that breaks any of this is a
+    // lifecycle problem, and ONE problem anywhere shuts the item: evidence that contradicts itself proves nothing.
+    const place = new Map(faultAll.map((r, i) => [r, Number.isInteger(r.seq) ? r.seq : i])), ems = new Map();
+    for (const r of faultAll) { if (!Number.isInteger(r.eid)) continue; const k = key(r); if (!ems.has(k)) ems.set(k, []); ems.get(k).push(r); }
+    let lifecycleProblems = 0; const counted = [];
+    for (const rows of ems.values()) {
+      rows.sort((a, b) => place.get(a) - place.get(b));
+      const dec = rows.filter((r) => r.action !== 'outcome'), outs = rows.filter((r) => r.action === 'outcome');
+      const agree = (f) => new Set(dec.map((r) => String(r[f] ?? ''))).size <= 1;
+      const send = dec.find((r) => r.action === 'pass' || r.action === 'release') ?? null;
+      let okL = ['pass', 'delay>release', 'delay>discard', 'drop', 'delay'].includes(dec.map((r) => r.action).join('>')) && agree('type') && agree('from') && agree('to') && agree('corr') && agree('corrFull') && outs.length <= 1;
+      if (okL && outs.length === 1) okL = send !== null && place.get(outs[0]) > place.get(send) && outs[0].type === send.type;
+      const handover = send !== null && send.corr && send.sync !== true && HANDOVER_TYPES.includes(send.type);
+      if (okL && handover) okL = typeof send.corrFull === 'string' && FULL.test(send.corrFull) && (send.corr === send.corrFull.slice(0, 8) || send.corr === send.corrFull);   // the short id is the first 8 hex, or the full id itself: 1 or 7 characters name no round
+      if (!okL) lifecycleProblems++; else if (handover && outs.length === 1 && outs[0].result === 'consumed') counted.push(send);
+    }
+    const sent = counted;
     // a SENT frame is evidence only from its sender's own file: the row's relay must be the roster member the row's `from` resolves to
     let wrongSource = 0;
     const fromOwnFile = (r) => { if (!Array.isArray(roster)) return true; const id = unshort(r.from), own = id !== null && roster.find((m) => m.id === id)?.name === r.relay; if (!own) wrongSource++; return own; };
-    const left = sent.filter((r) => inWin(r.at) && fromOwnFile(r)).map((r) => { const c = fullOf(r.corr), sp = c ? spans.get(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
-    const both = msSources && queueProblems === 0 ? [...spans.keys()].find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra)) : undefined;
+    const left = sent.filter((r) => inWin(r.at) && fromOwnFile(r)).map((r) => { const c = fulls.includes(r.corrFull) ? r.corrFull : null, sp = c ? spans.get(c) : null; return { corr: c !== null && sp && r.at >= sp[0] && r.at <= sp[1] ? c : null, from: unshort(r.from), to: unshort(r.to) }; });
+    const both = msSources && queueProblems === 0 && lifecycleProblems === 0 ? [...spans.keys()].find((c) => left.some((r) => r.corr === c && r.from === ra && r.to === rb) && left.some((r) => r.corr === c && r.from === rb && r.to === ra)) : undefined;
     rep.twoWayFrames = both !== undefined; rep.twoWayRound = both ?? null;
-    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, wrongSource, taken: sent.length, queueProblems, fullRoundsClean, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
+    rep.twoWayWindow = { from: w0 ?? null, to: w1 ?? null, sentRows: sent.length, fullRounds: fulls.length, spans: spans.size, ambiguousRounds, msSources, wrongSource, taken: sent.length, queueProblems, lifecycleProblems, fullRoundsClean, runBound: runId !== null, outside: sent.length - left.length, unresolved: left.filter((r) => r.corr === null || r.from === null || r.to === null).length };
     rep.replicaFrames = fault.filter((r) => r.replicate === true).length; rep.syncFrames = fault.filter((r) => r.sync === true && r.replicate !== true).length;
     rep.verdicts = { sendGap15s: judge(rep.summary.largest.sendGap, 15_000), applyGap15s: judge(rep.summary.largest.applyGap, 15_000) };
     rep.reconcile = await ask('the reconciliation', () => d.reconcile(run, expected, tok), true);   // a reader node joins: a write
