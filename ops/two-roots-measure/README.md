@@ -988,3 +988,26 @@ is bounded the same way and ends as `no-mesh`. A run whose own bound passes whil
 `deadline`.
 
 NOT covered: the heartbeat writer is still not started by anything, and no watchdog process is wired to a run.
+
+## The reader's watch after it leaves, and a mesh answer that contradicts itself (revision 22)
+
+**The reader (Aster 4fbab659).** One census answer after the reader has left is not a watch. Every census call is
+bounded (`censusMs`, trial value 2000): one that has not answered by then is unknown. The roots after the reader are
+known only when at least two censuses answered, no stretch longer than `maxGapMs` (trial value 2500) went unanswered
+from the departure to the first answer or between answers, and none failed. Less than that: `rootsAfterReader` and
+`winnerSteady` are null and the gate stays shut. The result carries `samplesAfterOk`, `afterSpanMs`, `afterMaxGapMs`
+and `afterSufficient`.
+
+The first link's `roleEvents` are a list of `{ isRoot: boolean }`. One event that says root latches `readerHeldRoot`
+true whatever `holdsRoot()` answers later (`readerRootEvent` says it came from an event). An event that says neither
+makes it null.
+
+The token is asked again after the join and after the first link. A stop that arrived meanwhile means no subscribe;
+the reader leaves and the result is `{ joined: true, stoppedEarly: true, left: true }`.
+
+**The mesh before the cut (R29 hardened).** "Nine of nine, complete" beside a pair listed by neither end, or a
+one-sided pair, is refused as contradicting itself, with nothing written. So is an answer without its two lists.
+The census driver now returns one observation per cross-group pair (`pairs: [{ a, b, aListsB, bListsA }]`, by slot).
+When an answer carries them the controller checks them (as many distinct pairs as the roster has, each true from both
+ends) and keeps them in the report as `meshBefore.pairs`. An answer without them still clears and the report says
+`pairs: null`: the controller does not yet REQUIRE the observations, and a sheet for a real run should.

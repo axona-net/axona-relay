@@ -23,7 +23,7 @@ const world = (o = {}) => {
     leave: async () => { w.calls.push('leave'); if (o.leaveThrows) throw new Error('stuck'); if (o.dupAtLeave && on) on(o.dupAtLeave); if (o.leaveMs) await w.sleep(o.leaveMs); w.left = o.leaveOk ?? true; if (o.dupAfterLeft && on) w.sleep(100).then(() => on(o.dupAfterLeft)); return w.left; } };
   w.roots = async () => { const ms = w.joined ? w.t - w.joinAt : -1; if (o.rootsMs) { const d = o.rootsMs(ms, w); if (d > 0) await w.sleep(d); } const r = (o.rootsAt ?? (() => [W]))(ms, w); if (r === 'throw') throw new Error('census unknown'); return r.map((id) => ({ id })); };
   w.winnerIds = async (id) => { w.calls.push('winnerIds'); w.askedWinner = id; if (o.heldMs) await w.sleep(o.heldMs); if (o.heldThrows) throw new Error('not readable'); return 'held' in o ? o.held : [...EXP]; };
-  w.rec = makeReconcile({ reader: w.reader, roots: w.roots, winnerIds: w.winnerIds, now: () => w.t, sleep: w.sleep });
+  w.rec = makeReconcile({ reader: w.reader, roots: w.roots, winnerIds: w.winnerIds, now: () => w.t, sleep: w.sleep, ...(o.recOpts ?? {}) });
   return w;
 };
 const run = async (o, expected = EXP, runObj = RUN, known = { survivor: W }) => { const w = world(o); let r = null, err = null, done = false, e0 = null;
@@ -116,6 +116,32 @@ console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
   const ok = await run({ describe: { ...base, id: ID } }), short = await run({ describe: { ...base, id: ID.slice(0, 64) } }), notHex = await run({ describe: { ...base, id: 'zz' + ID.slice(2) } }), none = await run({ describe: base }), num = await run({ describe: { ...base, id: 7 } });
   check('11 THE READER REPORTS ITS OWN FULL ID OR NONE: a 66-hex id from the reader\'s own description is reported lower-cased as readerId; a 64-hex id, one that is not hex, a number, and no id at all are each reported as null, never as a shorter or a guessed id',
     ok.r.readerId === ID.toLowerCase() && [short, notHex, none, num].every((x) => x.r.readerId === null), JSON.stringify([ok.r.readerId, short.r.readerId, notHex.r.readerId, none.r.readerId, num.r.readerId]));
+}
+{ // 12 after the departure: two answers that span the window, or unknown (Aster 4fbab659)
+  const slowAfter = await run({ rootsMs: (t, w) => (w.left ? 5100 : 0) }), control = await run({});
+  let n = 0; const oneGap = await run({ rootsMs: (t, w) => (w.left && ++n === 3 ? 3500 : 0) });           // the third census after the departure takes 3.5 s, the others answer at once
+  const deaf = await run({ rootsMs: (t, w) => (w.left ? 10_000_000 : 0) });                              // the census stops answering once the reader has left
+  const unknown = (x) => x.r !== null && !gate(x.r) && x.r.rootsAfterReader === null && x.r.winnerSteady === null && x.r.afterSufficient === false;
+  // each rule alone, with the other bounds set wide: ONE answer inside a patient census bound; and every census answering, 1.5 s apart, under a 1 s gap bound
+  const oneAnswer = await run({ rootsMs: (t, w) => (w.left ? 5100 : 0), recOpts: { censusMs: 60_000, maxGapMs: 60_000 } }), wideGaps = await run({ rootsMs: (t, w) => (w.left ? 1500 : 0), recOpts: { maxGapMs: 1000 } });
+  let k = 0; const firstLate = await run({ rootsMs: (t, w) => (w.left && ++k === 1 ? 4000 : 0), recOpts: { censusMs: 60_000 } });   // the FIRST census after the departure answers after 4 s, then all at once: nobody watched those 4 s
+  const sameWide = await run({ rootsMs: (t, w) => (w.left ? 1500 : 0) });                                 // the same slow census under the default 2.5 s gap bound: watched
+  check('12 ONE ANSWER AFTER THE DEPARTURE IS NOT A WATCH: with a census that takes 5.1 s once the reader has left, nothing is known of the roots after it: the count is null, steadiness is null, the gate stays shut. The same when a single census in the window takes 3.5 s (a gap nobody watched), and when the census stops answering altogether, which returns and does not hang. With the bounds set wide, a single answer is still not a watch; with every census answering 1.5 s apart under a 1 s gap bound, it is not one either, and under the default 2.5 s bound it is. A first answer that takes 4 s, followed by prompt ones, leaves the first 4 s unwatched: unknown. The control, answering at once, has many answers across the window and opens',
+    unknown(slowAfter) && unknown(oneGap) && !deaf.hung && unknown(deaf) && unknown(oneAnswer) && oneAnswer.r.samplesAfterOk === 1 && unknown(wideGaps) && wideGaps.r.samplesAfterOk >= 2 && unknown(firstLate) && firstLate.r.samplesAfterOk >= 2 && gate(sameWide.r) && gate(control.r) && control.r.afterSufficient === true && control.r.samplesAfterOk >= 2 && control.r.afterSpanMs >= 4000 && control.r.afterMaxGapMs <= 2500,
+    J([slowAfter, oneGap, deaf, oneAnswer, wideGaps, firstLate, sameWide, control].map((x) => x.r && [gate(x.r), x.r.rootsAfterReader, x.r.winnerSteady, x.r.samplesAfter, x.r.samplesAfterOk ?? null, x.r.afterSpanMs ?? null, x.r.afterMaxGapMs ?? null, x.hung])));
+}
+{ // 13 a root the reader held for a moment, said by its first link
+  const flash = await run({ firstLink: { roleEvidence: true, roleEvents: [{ isRoot: true }, { isRoot: false }] } }), quiet = await run({ firstLink: { roleEvidence: true, roleEvents: [{ isRoot: false }, { isRoot: false }] } });
+  const odd = await run({ firstLink: { roleEvidence: true, roleEvents: [{ isRoot: false }, { nature: 'root' }] } }), noList = await run({ firstLink: { roleEvidence: true } });
+  check('13 A ROOT THE READER HELD AND GAVE UP IS STILL A ROOT IT HELD: role events from the first link that say root and then not root latch readerHeldRoot true, though every later question to the reader says it holds none, and the gate stays shut. Events that never say root leave it false and the gate open. An event that does not say either way makes it null. A first link with no event list changes nothing',
+    flash.r.readerHeldRoot === true && !gate(flash.r) && flash.r.readerRootEvent === true && quiet.r.readerHeldRoot === false && gate(quiet.r) && odd.r.readerHeldRoot === null && !gate(odd.r) && noList.r.readerHeldRoot === false && gate(noList.r),
+    J([flash, quiet, odd, noList].map((x) => x.r && [x.r.readerHeldRoot, x.r.readerRootEvent ?? null, gate(x.r)])));
+}
+{ // 14 a stop that arrives while the reader is joining
+  const inJoin = await run({ live: (w) => !w.calls.includes('join') }), inLink = await run({ live: (w) => !w.calls.includes('firstLink') }), stuck = await run({ live: (w) => !w.calls.includes('join'), leaveOk: false });
+  check('14 A STOP DURING THE JOIN IS HEEDED BEFORE THE SUBSCRIBE, AND THE READER STILL LEAVES: a token that dies while the reader joins, or while its first link is read, means no subscribe is made (and, when it died during the join, the first link is not asked for either); the reader is asked to leave and the result says joined, stopped early, left. If it will not leave, that is thrown as before',
+    [inJoin, inLink].every((x) => x.r !== null && x.r.joined === true && x.r.stoppedEarly === true && x.r.left === true && !x.w.calls.includes('subscribe') && x.w.calls.includes('leave') && !gate(x.r)) && !inJoin.w.calls.includes('firstLink') && inLink.w.calls.includes('firstLink') && stuck.r === null && /did not leave/.test(String(stuck.err)) && stuck.e0?.readerLeft === false,
+    J([[inJoin.r, inJoin.w.calls], [inLink.r, inLink.w.calls], [stuck.err]]));
 }
 console.log(`\ntest-reader-driver: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

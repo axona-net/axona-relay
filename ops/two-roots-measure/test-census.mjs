@@ -88,5 +88,15 @@ const FULL = TOPIC + '0'.repeat(54), SAME_PREFIX = TOPIC + '0'.repeat(10) + '7'.
     && holed.complete === false && holed.mutual === 7 && J(holed.missing) === J([['b1-2', 'b2-3']]) && J(holed.oneSided) === J([{ pair: ['b1-1', 'b2-1'], notListedBy: 'b2-1' }])
     && none.complete === false && none.mutual === 0 && none.missing.length === 9 && oneGroup.complete === false && oneGroup.crossPairs === 0 && unknown && !/[0-9a-f]{40}/.test(J([full, holed, none])), J([full, holed, none.mutual, unknown]));
 }
+{ // 10 the pair observations (revision 22)
+  const all2 = roster.filter((r) => r.side === 'A').flatMap((a) => roster.filter((r) => r.side === 'B').flatMap((b) => [[a.name, b.name], [b.name, a.name]]));
+  const mk2 = (edges) => world({ edges }).c;
+  const full = await mk2(all2).baselineMesh(), holed = await mk2(all2.filter(([a, b]) => !(a === 'b1-2' && b === 'b2-3') && !(a === 'b2-3' && b === 'b1-2') && !(a === 'b2-1' && b === 'b1-1'))).baselineMesh();
+  const of = (m, a, b) => m.pairs.find((p) => p.a === a && p.b === b);
+  check('10 EVERY PAIR IS REPORTED AS IT WAS SEEN: the mesh answer carries one observation per cross-group pair, by slot, saying whether each end lists the other. Fully meshed: nine, all true both ways. With one pair listed by neither end and one by one end only, those two observations say so and the other seven are true both ways',
+    full.pairs.length === 9 && new Set(full.pairs.map((p) => p.a + '|' + p.b)).size === 9 && full.pairs.every((p) => p.aListsB === true && p.bListsA === true)
+      && holed.pairs.length === 9 && of(holed, 'b1-2', 'b2-3').aListsB === false && of(holed, 'b1-2', 'b2-3').bListsA === false && of(holed, 'b1-1', 'b2-1').aListsB === true && of(holed, 'b1-1', 'b2-1').bListsA === false && holed.pairs.filter((p) => p.aListsB && p.bListsA).length === 7,
+    JSON.stringify([full.pairs.length, holed.pairs.filter((p) => !(p.aListsB && p.bListsA))]));
+}
 console.log(`\ntest-census: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

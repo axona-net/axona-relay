@@ -141,9 +141,9 @@ export function makeCensus({ roster, topic: frozen, topicPrefix, dump }) {
     const roots = seen.filter((s) => s.isRoot).map((s) => ({ id: s.m.id, side: s.m.side, name: s.m.name, ...(s.epoch !== undefined ? { epoch: s.epoch } : {}) }));
     last = { read: seen.length, roots: roots.length, crossListings, mutualCrossEdges };
     // every cross-group pair, by slot: listed by both ends, by one, or by neither
-    const missing = [], oneSided = []; let crossPairs = 0;
-    for (const a of seen) if (a.m.side === 'A') for (const b of seen) if (b.m.side === 'B') { crossPairs++; const ab = a.cross.has(b.m.id), ba = b.cross.has(a.m.id); if (!ab && !ba) missing.push([a.m.name, b.m.name]); else if (!ab || !ba) oneSided.push({ pair: [a.m.name, b.m.name], notListedBy: ab ? b.m.name : a.m.name }); }
-    return { roots, crossListings, mutualCrossEdges, mesh: { crossPairs, mutual: mutualCrossEdges, missing, oneSided, complete: crossPairs > 0 && mutualCrossEdges === crossPairs } };
+    const missing = [], oneSided = [], pairs = []; let crossPairs = 0;
+    for (const a of seen) if (a.m.side === 'A') for (const b of seen) if (b.m.side === 'B') { crossPairs++; const ab = a.cross.has(b.m.id), ba = b.cross.has(a.m.id); pairs.push({ a: a.m.name, b: b.m.name, aListsB: ab, bListsA: ba }); if (!ab && !ba) missing.push([a.m.name, b.m.name]); else if (!ab || !ba) oneSided.push({ pair: [a.m.name, b.m.name], notListedBy: ab ? b.m.name : a.m.name }); }
+    return { roots, crossListings, mutualCrossEdges, mesh: { crossPairs, mutual: mutualCrossEdges, missing, oneSided, pairs, complete: crossPairs > 0 && mutualCrossEdges === crossPairs } };
   };
   return {
     roots: async () => (await read()).roots,

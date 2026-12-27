@@ -35,5 +35,19 @@ console.log('test-controller-r12: the mesh before the cut');
   check('C [A] NO MESH DRIVER, NO REAL RUN: a sheet in real mode with no baseline driver wired is refused, saying so, before any driver is called',
     none.out.ended === 'refused' && none.out.problems.some((p) => /mesh before the cut/.test(p)) && none.x.w.log.length === 0, J([none.out.ended, none.out.problems ?? null, none.x.w.log.length]));
 }
+{
+  // R29 hardened (revision 22; Aster 4fbab659): an answer that contradicts itself is not a mesh
+  const A3 = ['b1-1', 'b1-2', 'b1-3'], B3 = ['b2-1', 'b2-2', 'b2-3'], PAIRS = A3.flatMap((a) => B3.map((b) => ({ a, b, aListsB: true, bListsA: true })));
+  const withMissing = await real({ ...FULL, missing: [['b1-2', 'b2-3']] }), withOneSided = await real({ ...FULL, oneSided: [{ pair: ['b1-1', 'b2-1'], notListedBy: 'b2-1' }] });
+  const noLists = await real({ crossPairs: 9, mutual: 9, complete: true }), badList = await real({ ...FULL, missing: 'none' });
+  const holePair = await real({ ...FULL, pairs: PAIRS.map((p, i) => (i === 4 ? { ...p, bListsA: false } : p)) }), shortPairs = await real({ ...FULL, pairs: PAIRS.slice(0, 8) }), dupPairs = await real({ ...FULL, pairs: [...PAIRS.slice(0, 8), PAIRS[0]] }), vague = await real({ ...FULL, pairs: PAIRS.map((p, i) => (i === 2 ? { a: p.a, b: p.b } : p)) });
+  const kept = await real({ ...FULL, pairs: PAIRS }), bare = await real(FULL);
+  const refused = (x, re) => x.r.outcome === 'no-mesh' && re.test(String(x.r.meshProblem)) && wrote(x.x).length === 0 && x.out.clearance.ok === false;
+  check('D [A] A MESH ANSWER THAT CONTRADICTS ITSELF IS REFUSED, AND THE PAIR OBSERVATIONS ARE KEPT: nine of nine and "complete" beside a pair listed by neither end, or beside a one-sided pair, is refused as contradicting itself with nothing written. So is an answer without its two lists, or with a list that is not a list. When the answer carries the pair observations, they must be nine distinct pairs each listed from both ends: one pair not listed by one end, eight pairs, a repeated pair, and a pair that does not say are each refused. A consistent answer clears, and its nine observations are kept in the report; an answer without observations still clears and the report says none were given',
+    refused(withMissing, /contradicts itself/) && refused(withOneSided, /contradicts itself/) && refused(noLists, /contradicts itself|gave no list/) && refused(badList, /contradicts itself|gave no list/)
+      && refused(holePair, /b1-2 and b2-2/) && refused(shortPairs, /8 pair observations/) && refused(dupPairs, /distinct/) && refused(vague, /does not say/)
+      && kept.out.clearance.ok === true && Array.isArray(kept.r.meshBefore?.pairs) && kept.r.meshBefore.pairs.length === 9 && kept.r.meshBefore.pairs.every((p) => p.aListsB === true && p.bListsA === true) && bare.out.clearance.ok === true && bare.r.meshBefore?.pairs === null,
+    J([withMissing, withOneSided, noLists, badList, holePair, shortPairs, dupPairs, vague].map((x) => [x.r.outcome, x.r.meshProblem ?? null, wrote(x.x).length]).concat([[kept.out.clearance.ok, kept.r.meshBefore?.pairs?.length ?? null, bare.out.clearance.ok, bare.r.meshBefore?.pairs ?? 'absent']])));
+}
 console.log(`\ntest-controller-r12: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

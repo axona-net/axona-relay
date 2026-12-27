@@ -347,8 +347,26 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
         else if (m.crossPairs < 1 || m.mutual !== m.crossPairs || m.complete !== true) why = `the mesh before the cut has ${m.mutual} of ${m.crossPairs} pairs listed from both ends${m.complete === true || m.mutual !== m.crossPairs ? '' : ' and does not say it is complete'}`
           + (Array.isArray(m.missing) && m.missing.length ? `; listed by neither end: ${m.missing.map(slots).join(', ')}` : '') + (Array.isArray(m.oneSided) && m.oneSided.length ? `; one-sided: ${m.oneSided.map((o) => `${slots(o?.pair)} (${String(o?.notListedBy ?? '?')} does not list)`).join(', ')}` : '');
       }
+      // R29 hardened (revision 22; Aster 4fbab659). AN ANSWER THAT CONTRADICTS ITSELF IS NOT A MESH. "Nine of nine, complete"
+      // beside a pair listed by neither end, or by one end only, is refused; so is an answer without its two lists. When the
+      // answer carries the pair observations they are checked too: as many DISTINCT pairs as the roster has, each saying
+      // true from both ends. They are kept in the report, so that what was seen before the cut can be read afterwards.
+      let pairs = null;
+      if (why === null) {
+        if (!Array.isArray(m.missing) || !Array.isArray(m.oneSided)) why = 'the mesh before the cut contradicts itself: it says complete and gave no list of the pairs that are missing or one-sided';
+        else if (m.missing.length || m.oneSided.length) why = `the mesh before the cut contradicts itself: it says ${m.mutual} of ${m.crossPairs} pairs and complete, and names ${m.missing.length} pair(s) listed by neither end and ${m.oneSided.length} one-sided`;
+        else if (m.pairs !== undefined) {
+          const slot = (v) => (typeof v === 'string' && v ? v : null);
+          if (!Array.isArray(m.pairs) || m.pairs.length !== m.crossPairs) why = `the mesh before the cut contradicts itself: it says ${m.crossPairs} pairs and gave ${Array.isArray(m.pairs) ? m.pairs.length : 'no list of'} pair observations`;
+          else if (m.pairs.some((p) => slot(p?.a) === null || slot(p?.b) === null) || new Set(m.pairs.map((p) => `${p.a}|${p.b}`)).size !== m.pairs.length) why = 'the mesh before the cut contradicts itself: its pair observations are not distinct named pairs';
+          else { const vague = m.pairs.find((p) => typeof p.aListsB !== 'boolean' || typeof p.bListsA !== 'boolean'), hole = m.pairs.find((p) => p.aListsB !== true || p.bListsA !== true);
+            if (vague) why = `the mesh before the cut: the observation of ${vague.a} and ${vague.b} does not say whether each end lists the other`;
+            else if (hole) why = `the mesh before the cut contradicts itself: it says complete, and ${hole.a} and ${hole.b} are not listed from both ends`;
+            else pairs = m.pairs.map((p) => ({ a: p.a, b: p.b, aListsB: true, bListsA: true })); }
+        }
+      }
       if (why !== null) { rep.outcome = 'no-mesh'; rep.meshProblem = why; return rep; }
-      rep.meshBefore = { crossPairs: m.crossPairs, mutual: m.mutual }; step('mesh before the cut', rep.meshBefore);
+      rep.meshBefore = { crossPairs: m.crossPairs, mutual: m.mutual, pairs }; step('mesh before the cut', { crossPairs: m.crossPairs, mutual: m.mutual, pairObservations: pairs === null ? 0 : pairs.length });
     }
     frameTouched = true;
     await effect('control written', () => d.setControl({ ...(run.fault || {}), enabled: true, topics: [topic.prefix], syncTrace: true }, tok));
