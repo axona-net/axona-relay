@@ -765,3 +765,39 @@ from seven full ids, and the reciprocal check of the reader's links from seven l
 still come from its own `describe`.
 
 Mutants, 21 over the driver and R27: 21 caught, after five cases were added for four survivors of the first pass.
+
+## The release watchdog, revision 2 (Aster ea170ced)
+
+Each case was seen to fail first on the first watchdog: checks 7, 8, 8b and 9 of `test-release-watchdog.mjs`.
+
+**A disarm needs the relays' word.** Three files that say disabled are not a release. The disarm is obeyed only when the
+three files read disabled AND every slot of the manifest has acknowledged those very files, bound as below. Seen red: the
+files rewritten disabled with no relay having read them disarmed the watchdog while six relays still reported the cut.
+
+**The latch.** Before any control the watchdog writes `watchdog-released.json`. From then on `run-files.mjs` `linkCut`
+and `setControl` refuse: the run's drivers write no enabled control again. A write that still lands is found: the final
+check reads the three files and the acknowledgements together, and a file that is no longer the watchdog's text is
+written again (`report.rewrites`). Seen red: a late enabled write for side A, after six acknowledgements, left the report
+ok, six of six, with the cut back on disk.
+
+**An acknowledgement is bound.** It counts only for a slot of the manifest, from a status naming that slot, this run, the
+manifest's build, that slot's pid and start, read at or after the write, of the digest written, read valid and disabled.
+The slots are the manifest's six whatever list the watchdog was handed. With no manifest of this run every disable is
+still written and no acknowledgement is counted. Seen red: five handed slots reported ok five of five; a status of
+another slot and run with the right digest counted.
+
+**Time.** Its own monotonic clock (`io.mono`). The heartbeat is fresh while its content CHANGES; one stamped in the
+future is not one; the limit is reached at an age equal to it. The deadline is the wall time it is given (the
+controller's start plus the run's expiry), turned into monotonic time once at arming. It looks at least once a second.
+Its report says `closesMeasurement: true`.
+
+TRIAL VALUES (Aster ea170ced; Orion gave T + 35 min for the deadline), not yet in the sheet and not defaults in the code:
+expiry at the controller's start + 1,140 s, 30 s for the verified release, heartbeat age 90 s, a beat every 10 s.
+NOT built: nothing writes the heartbeat; the controller does not yet read the latch or the watchdog's report, so a
+watchdog's intervention does not yet close the measurement in the controller's own report; `preflight` still asks for
+the restart watchdog of `rollback.mjs` only. NOT started against anything.
+
+`test-release-watchdog.mjs`: 14 checks. Mutants, 25: 23 caught (one by the suite not ending). Two change no outcome: a
+file read enabled cannot be acknowledged as disabled, so the separate file check in the disarm is a second guard; and a
+wrong file is rewritten in the pass that finds it, after which its acknowledgement is lacking. The first pass of mutants
+caught 14: the suite could not tell one binding rule from another until check 11 spoiled them one at a time.

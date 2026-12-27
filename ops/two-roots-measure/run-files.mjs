@@ -27,6 +27,11 @@
 import { createHash } from 'node:crypto';
 
 export const sha = (text) => createHash('sha256').update(text).digest('hex');
+// THE RELEASE LATCH (Aster ea170ced). Once the release watchdog has written this file for a run, that run's drivers write no
+// ENABLED control again: not a link cut, not a frame control. Disabled writes are always allowed.
+export const releasedMarker = (L) => `${L.dir}/watchdog-released.json`;
+export const isReleased = (L, io) => { try { return typeof JSON.parse(io.read(releasedMarker(L)))?.runId === 'string'; } catch { return false; } };
+const RELEASED = 'the release watchdog has released this run: no enabled control is written';
 export const layout = (dir, slots) => ({ dir, slots: [...slots], manifest: `${dir}/manifest.json`, linkControl: (side) => `${dir}/link-control-${side}.json`, faultControl: `${dir}/fault-control.json`,
   linkStatus: (s) => `${dir}/${s}.link-status.json`, faultStatus: (s) => `${dir}/${s}.fault-status.json`, faultLog: (s) => `${dir}/${s}.fault.jsonl`, linkLog: (s) => `${dir}/${s}.link.jsonl`, obsLog: (s) => `${dir}/${s}.obs.jsonl` });
 
@@ -77,7 +82,7 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
   return {
     /** Preflight: a disabled control per side, of this run, carrying a fresh challenge. Returns what preflight is told for each slot. */
     async challenge(nonce) { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId, challenge: nonce })); const a = await acked(w); return { ...a, challenge: nonce, forSlot: (slot) => ({ path: L.linkControl(sideOf(slot)), digest: w[sideOf(slot)].digest, challenge: nonce }) }; },
-    async linkCut(run, tok) { const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
+    async linkCut(run, tok) { if (isReleased(L, io)) return { acknowledged: false, problem: RELEASED }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
     async linkRelease() { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId })); const a = await acked(w); return a.acknowledged ? { acknowledged: true, assisted: false } : a; },
     /** During the hold: is each side's control still the text this module wrote, and does every relay still report reading it? */
     async controlCheck() {
@@ -93,6 +98,7 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     /** Write the enabled frame control. Throws unless six of six report reading THIS text. `cfg` is the controller's (fault, topics, syncTrace). */
     async setControl(cfg, tok) {
       if (tok && !tok.live()) throw new Error('the clean-up had begun: the frame control was not written');
+      if (isReleased(L, io)) throw new Error(RELEASED);
       const text = JSON.stringify({ ...cfg, enabled: true, runId, peers: roster.map((r) => r.id) }), at = io.now(); io.write(L.faultControl, text); state.fault = { digest: sha(text), at, enabled: true };
       const a = await faultAcked(L, io, { w: state.fault, runId, timeoutMs: ackMs, pollMs }); if (!a.acknowledged) throw new Error('frame control not acknowledged: ' + a.problem);
       return a;

@@ -11,6 +11,23 @@
 // A running relay reads its control file and releases its own cut; that is
 // the whole mechanism (link-cut-control.mjs, fault-switch.mjs).
 //
+// REVISION 2 (Aster ea170ced):
+//   - THE LATCH. Before any control it writes `watchdog-released.json`. From
+//     then on the run's own drivers refuse to write an enabled control
+//     (run-files.mjs). A write that still lands is found: the final check reads
+//     the three files AND the six acknowledgements together, and a file that is
+//     no longer the text this watchdog wrote is written again.
+//   - AN ACKNOWLEDGEMENT IS BOUND. It counts only from a slot of the manifest,
+//     in a status file that names THAT slot, this run, the manifest's build and
+//     that slot's pid and start, read at or after the write, of the digest
+//     written. The slots are the manifest's six, whatever list it was handed.
+//   - A DISARM needs the relays' word: the three files disabled AND every slot's
+//     bound acknowledgement of those very files.
+//   - TIME is its own monotonic clock. The heartbeat is fresh while its content
+//     CHANGES; a heartbeat stamped in the future is not one. The deadline is
+//     the controller's start plus the run's expiry, taken once at arming.
+//   - ITS INTERVENTION CLOSES THE MEASUREMENT, released or not.
+//
 // IT RELEASES WHATEVER IT FINDS. Disabled is the safe state, so a manifest of
 // another run, or no manifest, does not stop the write; it is reported.
 // AN ACKNOWLEDGEMENT is a relay's status file naming the digest of the text
@@ -23,63 +40,110 @@
 // is never talked out of releasing a cut that is still on.
 //
 // NUMBERS IT IS GIVEN, AND GUESSES NONE: the deadline, the heartbeat limit,
-// the give-up time. The sheet states 45 minutes for the restart watchdog and
-// nothing for this one.
+// the give-up time. TRIAL VALUES from the reviewers: expiry at the
+// controller's start + 1,140 s, 30 s for the verified release, a heartbeat age
+// of 90 s, a beat every 10 s, a look at most every second.
 // =====================================================================
 import { createHash } from 'node:crypto';
+import { releasedMarker } from './run-files.mjs';
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const SIDES = ['A', 'B'];
-export const watchdogFiles = (L) => ({ heartbeat: `${L.dir}/controller-heartbeat.json`, disarm: `${L.dir}/watchdog-disarm.json`, report: `${L.dir}/watchdog-release.json`, armed: `${L.dir}/release-watchdog.json` });
+export const watchdogFiles = (L) => ({ heartbeat: `${L.dir}/controller-heartbeat.json`, disarm: `${L.dir}/watchdog-disarm.json`, report: `${L.dir}/watchdog-release.json`, armed: `${L.dir}/release-watchdog.json`, released: releasedMarker(L) });
 const readJson = (io, p) => { try { return JSON.parse(io.read(p)); } catch { return null; } };
+const readText = (io, p) => { try { return io.read(p); } catch { return null; } };
 
-/** Are all three controls disabled right now? A file that is missing or does not parse is NOT disabled: nobody can say what a relay last read. */
+/** Do all three control FILES read disabled right now? A file that is missing or does not parse is NOT disabled. This says nothing of the relays. */
 export function controlsDisabled(L, io) {
   const off = (p) => readJson(io, p)?.enabled === false;
   return SIDES.every((s) => off(L.linkControl(s))) && off(L.faultControl);
 }
 
-/** One look. Returns { act: 'wait' | 'release' | 'disarmed', why }. */
-export function decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs }) {
-  const F = watchdogFiles(L), t = io.now();
+/** The manifest of THIS run, or null with the reason. Its slots are the roster the watchdog binds to. */
+function rosterOf(L, io, runId) {
+  const man = readJson(io, L.manifest);
+  if (!man) return { man: null, why: 'the manifest is missing or does not parse' };
+  if (man.runId !== runId) return { man: null, why: 'the manifest is of another run' };
+  const names = Object.keys(man.slots || {});
+  if (!names.length || names.some((n) => man.slots[n]?.side !== 'A' && man.slots[n]?.side !== 'B')) return { man: null, why: 'the manifest names no slots with sides' };
+  return { man, names, why: null };
+}
+/** Is `st` slot `s`'s OWN acknowledgement of the control whose digest is `digest`, read at or after `at`? */
+function boundAck(st, man, runId, s, digest, at) {
+  const c = st?.control, me = man.slots[s];
+  return !!c && typeof digest === 'string' && st.slot === s && st.runId === runId && st.build === man.build && st.pid === me.pid && st.startedAt === me.start
+    && c.read === 'valid' && c.enabled === false && c.digest === digest && (at === null || st.ackAt >= at);
+}
+/** Released AND SAID SO: the three files disabled, and every slot of the manifest bound to those very files. */
+export function releaseVerified(L, io, runId) {
+  if (!controlsDisabled(L, io)) return false;
+  const { man, names } = rosterOf(L, io, runId); if (!man) return false;
+  const dig = { A: sha(readText(io, L.linkControl('A')) ?? ''), B: sha(readText(io, L.linkControl('B')) ?? ''), f: sha(readText(io, L.faultControl) ?? '') };
+  return names.every((s) => boundAck(readJson(io, L.linkStatus(s)), man, runId, s, dig[man.slots[s].side], null) && boundAck(readJson(io, L.faultStatus(s)), man, runId, s, dig.f, null));
+}
+
+/**
+ * One look. `beat` is the watcher's own memory of the heartbeat: { key, seenAt } on the monotonic clock. Returns { act, why }.
+ * A heartbeat is FRESH while its content changes. Its own stamp is read only to refuse one from the future.
+ */
+export function decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs, beat }) {
+  const F = watchdogFiles(L), mono = io.mono ? io.mono() : io.now();
   const dis = readJson(io, F.disarm);
-  if (dis && dis.runId === runId) { if (controlsDisabled(L, io)) return { act: 'disarmed', why: 'disarmed with every control already disabled' }; }
-  if (t >= deadlineAt) return { act: 'release', why: 'the deadline has passed' };
-  const hb = readJson(io, F.heartbeat), last = hb && hb.runId === runId && Number.isFinite(hb.at) ? hb.at : null;
-  if (last === null) return t - armedAt > heartbeatMaxMs ? { act: 'release', why: 'no heartbeat of this run was ever written' } : { act: 'wait', why: 'no heartbeat yet' };
-  if (t - last > heartbeatMaxMs) return { act: 'release', why: `the controller's heartbeat is ${t - last} ms old` };
+  if (dis && dis.runId === runId && releaseVerified(L, io, runId)) return { act: 'disarmed', why: 'disarmed: every control disabled and acknowledged by every slot' };
+  if (mono >= deadlineAt) return { act: 'release', why: 'the deadline has passed' };
+  const hb = readJson(io, F.heartbeat), mine = hb && hb.runId === runId && Number.isFinite(hb.at), future = mine && hb.at > io.now() + 2000;
+  if (mine && !future) { const key = `${hb.n ?? ''}:${hb.at}`; if (beat.key !== key) { beat.key = key; beat.seenAt = mono; } }
+  if (beat.key === null || beat.key === undefined) return mono - armedAt >= heartbeatMaxMs ? { act: 'release', why: future ? 'the only heartbeat is stamped in the future' : 'no heartbeat of this run was ever written' } : { act: 'wait', why: 'no heartbeat yet' };
+  if (mono - beat.seenAt >= heartbeatMaxMs) return { act: 'release', why: `the controller's heartbeat has not changed for ${mono - beat.seenAt} ms` };
   return { act: 'wait', why: 'heartbeat fresh' };
 }
 
-/** Write the three controls DISABLED and ask until six of six acknowledge both, or giveUpMs passes. Returns the report it also writes. */
+/** Latch the release, write the three controls DISABLED, and ask until every slot's bound acknowledgement and the three files agree, or giveUpMs passes. */
 export async function releaseAll(L, io, { runId, why, giveUpMs, pollMs = 250 }) {
-  const F = watchdogFiles(L), at = io.now(), problems = [], man = readJson(io, L.manifest);
-  if (!man) problems.push('the manifest is missing or does not parse'); else if (man.runId !== runId) problems.push('the manifest is of another run');
-  const sideOf = (slot) => man?.slots?.[slot]?.side ?? null, digests = { link: {}, fault: null };
-  for (const side of SIDES) { const text = JSON.stringify({ enabled: false, cutNodes: [], runId, by: 'release-watchdog', why, at }); try { io.write(L.linkControl(side), text); digests.link[side] = sha(text); } catch (e) { problems.push(`the link control of side ${side} could not be written (${String(e?.code || e?.message || e)})`); } }
-  { const text = JSON.stringify({ enabled: false, runId, by: 'release-watchdog', why, at }); try { io.write(L.faultControl, text); digests.fault = sha(text); } catch (e) { problems.push(`the frame control could not be written (${String(e?.code || e?.message || e)})`); } }
-  const ack = (st, digest) => { const c = st?.control; return !!c && digest !== null && digest !== undefined && c.read === 'valid' && c.enabled === false && c.digest === digest; };
-  let lackLink = [], lackFault = [];
+  const F = watchdogFiles(L), t0 = io.now(), problems = [], { man, names, why: manWhy } = rosterOf(L, io, runId);
+  if (!man) problems.push(manWhy);
+  const slots = man ? names : L.slots;
+  if (man) { const untold = names.filter((n) => !L.slots.includes(n)), extra = L.slots.filter((n) => !names.includes(n)); if (untold.length || extra.length) problems.push(`the watchdog was handed ${L.slots.length} slots and the manifest names ${names.length}${untold.length ? ` (not handed: ${untold.join(', ')})` : ''}${extra.length ? ` (not in the manifest: ${extra.join(', ')})` : ''}`); }
+  // THE LATCH comes first: from this write on, the run's drivers write no enabled control.
+  try { io.write(F.released, JSON.stringify({ runId, by: 'release-watchdog', why, at: t0 })); } catch (e) { problems.push(`the release latch could not be written (${String(e?.code || e?.message || e)})`); }
+  const wrote = { A: null, B: null, f: null }; let rewrites = 0;
+  const put = (key, path, obj) => { const text = JSON.stringify(obj); try { io.write(path, text); wrote[key] = { digest: sha(text), at: io.now() }; return true; } catch (e) { problems.push(`${key === 'f' ? 'the frame control' : `the link control of side ${key}`} could not be written (${String(e?.code || e?.message || e)})`); return false; } };
+  const putLink = (side) => put(side, L.linkControl(side), { enabled: false, cutNodes: [], runId, by: 'release-watchdog', why, at: io.now(), n: rewrites });
+  const putFrame = () => put('f', L.faultControl, { enabled: false, runId, by: 'release-watchdog', why, at: io.now(), n: rewrites });
+  for (const side of SIDES) putLink(side); putFrame();                                   // every disable is attempted, whatever was wrong above
+  let lackLink = slots.slice(), lackFault = slots.slice(), filesOk = false;
   for (;;) {
-    lackLink = L.slots.filter((s) => { const side = sideOf(s); return side === null ? !SIDES.some((x) => ack(readJson(io, L.linkStatus(s)), digests.link[x])) : !ack(readJson(io, L.linkStatus(s)), digests.link[side]); });
-    lackFault = L.slots.filter((s) => !ack(readJson(io, L.faultStatus(s)), digests.fault));
-    if ((!lackLink.length && !lackFault.length) || io.now() - at >= giveUpMs) break;
+    // the files and the acknowledgements are read TOGETHER: a file that is no longer this watchdog's text is written again
+    const cur = { A: readText(io, L.linkControl('A')), B: readText(io, L.linkControl('B')), f: readText(io, L.faultControl) };
+    filesOk = true;
+    for (const k of ['A', 'B', 'f']) if (wrote[k] === null || cur[k] === null || sha(cur[k]) !== wrote[k].digest) { filesOk = false; rewrites++; if (k === 'f') putFrame(); else putLink(k); }
+    if (man) {
+      lackLink = slots.filter((s) => { const w = wrote[man.slots[s].side]; return !w || !boundAck(readJson(io, L.linkStatus(s)), man, runId, s, w.digest, w.at); });
+      lackFault = slots.filter((s) => !wrote.f || !boundAck(readJson(io, L.faultStatus(s)), man, runId, s, wrote.f.digest, wrote.f.at));
+    }
+    if ((filesOk && man && !lackLink.length && !lackFault.length) || io.now() - t0 >= giveUpMs) break;
     await io.sleep(pollMs);
   }
-  for (const s of lackLink) problems.push(`${s} did not report reading the disabled link control`);
-  for (const s of lackFault) problems.push(`${s} did not report reading the disabled frame control`);
-  const report = { runId, by: 'release-watchdog', why, at, endedAt: io.now(), written: { linkA: digests.link.A !== undefined, linkB: digests.link.B !== undefined, frame: digests.fault !== null }, acknowledged: { link: L.slots.length - lackLink.length, frame: L.slots.length - lackFault.length, of: L.slots.length }, ok: problems.length === 0, problems };
+  if (!man) problems.push('with no manifest of this run no acknowledgement can be bound to a slot: none is counted');
+  else { for (const s of lackLink) problems.push(`${s} did not report reading the disabled link control`); for (const s of lackFault) problems.push(`${s} did not report reading the disabled frame control`); }
+  if (!filesOk) problems.push('a control file on disk is not the text this watchdog wrote');
+  const report = { runId, by: 'release-watchdog', why, at: t0, endedAt: io.now(), closesMeasurement: true, rewrites, written: { linkA: wrote.A !== null, linkB: wrote.B !== null, frame: wrote.f !== null },
+    acknowledged: { link: man ? slots.length - lackLink.length : 0, frame: man ? slots.length - lackFault.length : 0, of: slots.length }, ok: problems.length === 0, problems };
   try { io.write(F.report, JSON.stringify(report)); } catch { /* the report is evidence; the release is the work */ }
   return report;
 }
 
-/** The loop. Ends as { ended: 'disarmed' } or { ended: 'released', report }. All three numbers must be given. */
+/**
+ * The loop. Ends as { ended: 'disarmed' } or { ended: 'released', report }. Every number must be given.
+ * deadlineAt is on the wall clock (the controller's start plus the run's expiry); it is turned into monotonic time once, here.
+ */
 export async function runWatchdog(L, io, { runId, deadlineAt, heartbeatMaxMs, giveUpMs, pollMs = 1000 }) {
   if (typeof runId !== 'string' || !runId) throw new Error('release-watchdog: no run id');
   for (const [k, v] of Object.entries({ deadlineAt, heartbeatMaxMs, giveUpMs })) if (!Number.isFinite(v) || v <= 0) throw new Error(`release-watchdog: ${k} is not stated`);
-  const armedAt = io.now();
+  if (!(pollMs > 0 && pollMs <= 1000)) throw new Error('release-watchdog: it must look at least once a second');
+  const mono = () => (io.mono ? io.mono() : io.now()), armedAt = mono(), deadlineMono = armedAt + Math.max(0, deadlineAt - io.now()), beat = { key: null, seenAt: armedAt };
   for (;;) {
-    const d = decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs });
+    const d = decide(L, io, { runId, armedAt, deadlineAt: deadlineMono, heartbeatMaxMs, beat });
     if (d.act === 'disarmed') return { ended: 'disarmed', why: d.why };
     if (d.act === 'release') return { ended: 'released', report: await releaseAll(L, io, { runId, why: d.why, giveUpMs }) };
     await io.sleep(pollMs);
@@ -91,7 +155,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const [dir, runId, dl, hb, gu, slots] = process.argv.slice(2);
   if (!dir || !runId || !(Number(dl) > 0) || !(Number(hb) > 0) || !(Number(gu) > 0) || !slots) { console.error('usage: release-watchdog.mjs <runDir> <runId> <deadlineSeconds> <heartbeatMaxSeconds> <giveUpSeconds> <slot,slot,...>'); process.exit(2); }
   const fs = await import('node:fs'), { layout } = await import('./run-files.mjs'), { execFileSync } = await import('node:child_process');
-  const L = layout(dir, slots.split(',')), io = { read: (p) => fs.readFileSync(p, 'utf8'), write: (p, t) => fs.writeFileSync(p, t), now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+  const L = layout(dir, slots.split(',')), io = { read: (p) => fs.readFileSync(p, 'utf8'), write: (p, t) => fs.writeFileSync(p, t), now: () => Date.now(), mono: () => performance.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
   let start = null; try { start = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8' }).trim() || null; } catch { start = null; }
   io.write(watchdogFiles(L).armed, JSON.stringify({ pid: process.pid, start, runId, armedAt: Date.now(), deadlineAt: Date.now() + Number(dl) * 1000, heartbeatMaxMs: Number(hb) * 1000 }));
   const out = await runWatchdog(L, io, { runId, deadlineAt: Date.now() + Number(dl) * 1000, heartbeatMaxMs: Number(hb) * 1000, giveUpMs: Number(gu) * 1000 });
