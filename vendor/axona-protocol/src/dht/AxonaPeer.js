@@ -4772,13 +4772,13 @@ export class AxonaPeer extends DHT {
       throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
         `peer.pub: this message costs ${bodyBytes} bytes inside a frame; the limit is ${WIRE_BODY_MAX} ` +
         `(a ${WIRE_FRAME_CEILING}-byte frame on the wire, less ${WIRE_FRAME_RESERVE} for routing fields). ` +
-        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        `Chunk large payloads with @axona/protocol/std/chunk.js (publishChunkedBytes).`,
         { context: { topic: desc.name, size: json.length, bodyBytes, max: WIRE_BODY_MAX, frameCeiling: WIRE_FRAME_CEILING } });
     }
     if (this._maxPublishBytes != null && json.length > this._maxPublishBytes) {
       throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
         `peer.pub: enveloped message ${json.length}B exceeds this app's own limit ${this._maxPublishBytes}B (maxPublishBytes). ` +
-        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        `Chunk large payloads with @axona/protocol/std/chunk.js (publishChunkedBytes).`,
         { context: { topic: desc.name, size: json.length, max: this._maxPublishBytes } });
     }
 
