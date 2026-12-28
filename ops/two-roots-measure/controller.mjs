@@ -266,8 +266,11 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   // time one call has. It then calls `tok.began()`. A release seen there is kept and ends the run when the call returns.
   let phase = 'run', pendingRelease = null, opsBegun = 0, opsAfterRelease = 0;
   const open = new Set(), tok = { live: () => phase === 'run',
-    check: async () => { if (phase !== 'run' || pendingRelease) return false; try { await latch(); return true; } catch (e) { if (e instanceof Released) { pendingRelease = e; return false; } throw e; } },
-    began: () => { if (pendingRelease) opsAfterRelease++; else opsBegun++; } };
+    // The answer to the latch may come back AFTER the clean-up has begun, or after the call that asked was abandoned at its
+    // bound (revision 26; Aster 53476343). So the phase and the kept release are read again AFTER the await, and `began()`
+    // itself refuses: it returns false, and counts nothing, unless the run is still live at the instant the operation starts.
+    check: async () => { if (phase !== 'run' || pendingRelease) return false; try { await latch(); } catch (e) { if (e instanceof Released) { pendingRelease = e; return false; } if (phase !== 'run') return false; throw e; } return phase === 'run' && !pendingRelease; },
+    began: () => { if (phase !== 'run') return false; if (pendingRelease) { opsAfterRelease++; return false; } opsBegun++; return true; } };
   let readerState = 'not-called';                                       // R27: not-called | called | left | unverified
   const callMs = Number.isFinite(run.callMs) && run.callMs > 0 ? run.callMs : Infinity;
   // A call that WRITES (a control, a cut, a message, a reader node joining) is marked; one that only reads is not.

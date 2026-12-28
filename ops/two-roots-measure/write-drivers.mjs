@@ -26,7 +26,7 @@ export function makeWriters({ sides }) {
   for (const s of SIDES) if (typeof sides?.[s]?.publish !== 'function' || typeof sides?.[s]?.seat !== 'function') throw new Error(`makeWriters: side ${s} needs publish and seat`);
   // Before EACH operation: the token is live, and, where the token can ask it, the release latch reads "not released"
   // (revision 24). `began()` tells the controller that one more operation was started.
-  const clear = async (tok) => { if (typeof tok?.live !== 'function' || tok.live() !== true) return false; if (typeof tok.check === 'function' && (await tok.check()) !== true) return false; if (typeof tok.began === 'function') tok.began(); return true; };
+  const clear = async (tok) => { if (typeof tok?.live !== 'function' || tok.live() !== true) return false; if (typeof tok.check === 'function') { if ((await tok.check()) !== true) return false; if (tok.live() !== true) return false; } if (typeof tok.began === 'function' && tok.began() === false) return false; return true; };   // live is read again after the await, and `began` may still refuse
 
   /** run.writesPerSide writes on each side, A1 B1 A2 B2 ... Returns { keys, bySide: { A, B }, stoppedEarly }. */
   async function writeEachSide(run, tok) {

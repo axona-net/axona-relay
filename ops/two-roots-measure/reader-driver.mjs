@@ -94,7 +94,7 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
     const CANCEL = Symbol('cancel');
     try {
       if (typeof tok.check === 'function' && (await tok.check()) !== true) throw CANCEL;   // revision 24: the latch, immediately before the join
-      if (typeof tok.began === 'function') tok.began();
+      if (tok.live() !== true || (typeof tok.began === 'function' && tok.began() === false)) throw CANCEL;   // revision 26: read again after the await
       attempted = true;
       if ((await reader.join()) !== true) throw new Error('reconcile: the reader did not join');
       if (tok.live() !== true) throw CANCEL;                           // the stop arrived while the reader was joining
@@ -106,7 +106,7 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
       if (malformed) { seen.unknown = true; eventsMalformed = true; }
       if (roleEvents !== null) for (const e of roleEvents) { if (e?.isRoot === true) { seen.readerHeld = true; rootEvent = true; } else if (e?.isRoot !== false) seen.unknown = true; }
       if (tok.live() !== true || (typeof tok.check === 'function' && (await tok.check()) !== true)) throw CANCEL;   // and immediately before the subscribe
-      if (typeof tok.began === 'function') tok.began();
+      if (tok.live() !== true || (typeof tok.began === 'function' && tok.began() === false)) throw CANCEL;
       t0 = now();
       await reader.subscribe((id) => { if (closed) return; const t = now(); counts.set(id, (counts.get(id) || 0) + 1); if (!firstAt.has(id)) { firstAt.set(id, t); if (lastNeededAt === null && want.has(id) && expected.every((k) => firstAt.has(k))) lastNeededAt = t; } });
       // until 5 s have passed since the last required first delivery; or, with the replay unfinished, until the budget is spent

@@ -94,7 +94,11 @@ async function linkAcked(L, io, { written, runId, sideOf, timeoutMs, pollMs = 25
 export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250, gatewayMaxAgeMs = undefined }) {
   // NO ENABLE WITHOUT A FRESH TEN OF TEN OF THIS RUN (revision 25; Aster 06a39ae2), when the drivers are told the limit.
   const gwMem = { seq: null, finishedAt: null };
-  const gatewayRefused = () => { if (gatewayMaxAgeMs === undefined) return null; const g = readGateway(L, io, { runId, maxAgeMs: gatewayMaxAgeMs, mem: gwMem }); return g.ok ? null : `${g.why}: no enabled control is written`; };
+  const gatewayRefused = () => { if (gatewayMaxAgeMs === undefined) return null; const g = readGateway(L, io, { runId, maxAgeMs: gatewayMaxAgeMs, mem: gwMem }); if (!g.ok) return `${g.why}: no enabled control is written`;
+    // and the release watchdog must have SEEN a good observation of this run (revision 26; Aster f757cd2f): the allowance it
+    // gives a first observation is then over before any cut can be live
+    let seen = null; try { seen = JSON.parse(io.read(`${L.dir}/watchdog-gateway-seen.json`)); } catch { seen = null; }
+    return seen && seen.runId === runId && Number.isInteger(seen.seq) && seen.seq <= g.seq ? null : 'the release watchdog has not seen a good gateway check of this run: no enabled control is written'; };
   const state = { written: null, fault: null };                       // link: per side { digest, at, enabled, cutNodes }; fault: { digest, at, enabled }
   const sideOf = (slot) => roster.find((r) => r.name === slot)?.side ?? null;
   const other = (side) => roster.filter((r) => r.side !== side).map((r) => r.id);

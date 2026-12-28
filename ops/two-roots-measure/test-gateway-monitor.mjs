@@ -65,5 +65,17 @@ console.log('test-gateway-monitor: the gateway check that runs apart from the co
       && cycleFits({ maxAgeMs: 30_000, burstMaxMs: 6000, sleepMs: 5000, readerPollMs: 1000 }) === true && cycleFits({ maxAgeMs: 30_000, burstMaxMs: 6000, sleepMs: 30_000, readerPollMs: 1000 }) === false && cycleFits({ maxAgeMs: 30_000, burstMaxMs: 10_000, sleepMs: 10_000, readerPollMs: 1000 }) === false && cycleFits({ maxAgeMs: 30_000, burstMaxMs: 6000, sleepMs: 5000 }) === false,
     J([no, noFn, went?.seq, yes, after]));
 }
+{ // 6 exact counts, and one seq is one observation (revision 26; Aster f757cd2f)
+  const w = world(), m = w.mon(); w.bursts = [{ sent: 10, received: 11 }]; const over = await m.observe(), rOver = w.read();
+  const h = world(); await h.mon().observe(); h.files.set(gatewayStatus(h.L), J({ ...h.status(), received: 11 })); const rHand = h.read();
+  // the same seq read again and again is the same observation: it ages, and a new finish time on it is not a new observation
+  const g = world(), mg = g.mon(), mem = { seq: null, finishedAt: null }; await mg.observe(); const first = g.read(mem), again = g.read(mem); g.t += 20_000; const aged = g.read(mem); g.t += 11_000; const stale = g.read(mem);
+  g.files.set(gatewayStatus(g.L), J({ ...g.status(), finishedAt: g.t })); const refreshed = g.read(mem);
+  const g2 = world(), m2 = g2.mon(), mem2 = { seq: null, finishedAt: null }; await m2.observe(); g2.read(mem2); const orig = g2.status(); g2.files.set(gatewayStatus(g2.L), J({ ...orig, startedAt: orig.startedAt + 1 })); const altered = g2.read(mem2);
+  g2.files.set(gatewayStatus(g2.L), J(orig)); const restored = g2.read(mem2); await m2.observe(); const next = g2.read(mem2);
+  check('6 THE COUNTS MUST BE EXACT, AND ONE SEQ IS ONE OBSERVATION: a burst that reports eleven received of ten sent is a FAILURE at the monitor, kept as the first failure, and is refused by the reader; a status edited to say eleven of ten is refused too. Read twice, the same observation is ok twice; it is still ok 20 s on and stale 31 s on. Giving that same seq a new finish time does NOT refresh it: it is refused as changed. Any other change under the same seq is refused. The unchanged original reads ok again, and the next seq is accepted',
+    over.ok === false && over.firstFailure?.seq === 1 && rOver.ok === false && rHand.ok === false && /11/.test(rHand.why) && first.ok === true && again.ok === true && aged.ok === true && stale.ok === false && /old/.test(stale.why) && refreshed.ok === false && /same seq|changed/.test(refreshed.why) && altered.ok === false && /same seq|changed/.test(altered.why) && restored.ok === true && next.ok === true && next.seq === 2,
+    J([over, rOver, rHand, first, again, aged, stale, refreshed, altered, restored, next]));
+}
 console.log(`\ntest-gateway-monitor: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

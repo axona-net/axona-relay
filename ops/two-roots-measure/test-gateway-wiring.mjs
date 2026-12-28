@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { layout, relayEnv, writeManifest, makeDrivers } from './run-files.mjs';
 import { createFaultSwitch } from './fault-switch.mjs';
 import { createLinkCutControl } from './link-cut-control.mjs';
-import { runWatchdog, releaseVerified, watchdogFiles } from './release-watchdog.mjs';
+import { runWatchdog, decide, releaseVerified, watchdogFiles } from './release-watchdog.mjs';
 import { makeGatewayMonitor, gatewayStatus, gatewayStop } from './gateway-monitor.mjs';
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
@@ -87,7 +87,8 @@ let delayActing = null, delayStopOnly = null;
   const w = await world({ cut: false }); const mk = (opt) => makeDrivers(w.L, w.io, { runId: RID, roster, ...opt });
   const mon = makeGatewayMonitor({ L: w.L, runId: RID, io: { read: (p) => readFileSync(p, 'utf8'), writeAtomic: (p, t) => writeFileSync(p, t), now: () => w.clock }, ping: async (n) => ({ sent: n, received: w.loss ? n - 1 : n }) });
   const gated = mk({ gatewayMaxAgeMs: MAX }), before = await gated.linkCut({}, tok); let setBefore = null; try { await gated.setControl({ dropPct: 0 }, tok); setBefore = 'wrote'; } catch (e) { setBefore = String(e.message); }
-  await mon.observe(); const fresh = await gated.linkCut({}, tok); const onNow = w.cutOn(); await gated.linkRelease();
+  await mon.observe(); decide(w.L, w.io, { runId: RID, armedAt: w.clock, deadlineAt: w.clock + 1_000_000, heartbeatMaxMs: 90_000, beat: { key: null, seenAt: w.clock }, gateway: { maxAgeMs: MAX, mem: { seq: null, finishedAt: null }, seenOk: false } });   // a watchdog looks once and says it saw a good check
+  const fresh = await gated.linkCut({}, tok); const onNow = w.cutOn(); await gated.linkRelease();
   w.clock += 31_000; const stale = await gated.linkCut({}, tok);
   await mon.observe(); w.loss = true; await mon.observe(); w.loss = false; await mon.observe(); const afterLoss = await gated.linkCut({}, tok), rel = await gated.linkRelease();
   const ungated = await mk({}).linkCut({}, tok); await mk({}).linkRelease();
@@ -99,6 +100,19 @@ let delayActing = null, delayStopOnly = null;
 { // 5 shutdown: the monitor outlives the cut
   const w = await gworld(); const early = w.mon.stop(() => releaseVerified(w.L, w.io, RID)); await w.d.linkRelease(); await w.d.clearControl(); const late = w.mon.stop(() => releaseVerified(w.L, w.io, RID));
   check('5 THE MONITOR IS NOT STOPPED WHILE THE CUT IS UP: asked to stop with the cut on, it refuses and goes on. After both controls are written disabled and all six relays have said so, it stops', early.stopped === false && late.stopped === true && w.mon.stopped() === true, J([early, late]));
+  w.end();
+}
+{ // 6 no enable until the WATCHDOG has seen a good observation (revision 26; Aster f757cd2f)
+  const w = await world({ cut: false }); const gated = makeDrivers(w.L, w.io, { runId: RID, roster, gatewayMaxAgeMs: MAX });
+  const mon = makeGatewayMonitor({ L: w.L, runId: RID, io: { read: (p) => readFileSync(p, 'utf8'), writeAtomic: (p, t) => writeFileSync(p, t), now: () => w.clock }, ping: async (n) => ({ sent: n, received: n }) });
+  await mon.observe(); const unseen = await gated.linkCut({}, tok);                    // a fresh ten of ten exists, and no watchdog has looked at it
+  const gw = { maxAgeMs: MAX, mem: { seq: null, finishedAt: null }, seenOk: false }, beat = { key: null, seenAt: w.clock };
+  decide(w.L, w.io, { runId: RID, armedAt: w.clock, deadlineAt: w.clock + 1_000_000, heartbeatMaxMs: 90_000, beat, gateway: gw });
+  const seen = await gated.linkCut({}, tok); const on = w.cutOn(); await gated.linkRelease();
+  // the marker of ANOTHER run's watchdog does not count
+  writeFileSync(watchdogFiles(w.L).gatewaySeen, J({ runId: OLD, seq: 1, at: w.clock })); const otherRun = await gated.linkCut({}, tok);
+  check('6 THE WATCHDOG MUST HAVE SEEN A GOOD CHECK BEFORE ANYTHING IS ENABLED: with a fresh ten of ten on disk and no watchdog having read it, the cut is refused, saying the watchdog has not seen one. After one look by a watchdog that reads the gateway, the same cut is written and applied by six relays. A marker left by another run\'s watchdog does not count. So the allowance the watchdog gives a first observation is over before any cut can be live',
+    unseen.acknowledged === false && /watchdog has not/.test(String(unseen.problem)) && gw.seenOk === true && seen.acknowledged === true && on === true && otherRun.acknowledged === false && /watchdog has not/.test(String(otherRun.problem)), J([unseen, gw.seenOk, seen.acknowledged, on, otherRun]));
   w.end();
 }
 console.log(`\n    measured on the fake clock, from the publication of a failed burst to the release: watchdog acting ${delayActing} ms; stop check only, controller 1 s into a 60 s call ${delayStopOnly} ms`);

@@ -50,7 +50,7 @@ import { readGateway } from './gateway-monitor.mjs';
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const SIDES = ['A', 'B'];
-export const watchdogFiles = (L) => ({ heartbeat: `${L.dir}/controller-heartbeat.json`, disarm: `${L.dir}/watchdog-disarm.json`, report: `${L.dir}/watchdog-release.json`, armed: `${L.dir}/release-watchdog.json`, released: releasedMarker(L) });
+export const watchdogFiles = (L) => ({ gatewaySeen: `${L.dir}/watchdog-gateway-seen.json`, heartbeat: `${L.dir}/controller-heartbeat.json`, disarm: `${L.dir}/watchdog-disarm.json`, report: `${L.dir}/watchdog-release.json`, armed: `${L.dir}/release-watchdog.json`, released: releasedMarker(L) });
 const readJson = (io, p) => { try { return JSON.parse(io.read(p)); } catch { return null; } };
 const readText = (io, p) => { try { return io.read(p); } catch { return null; } };
 
@@ -97,7 +97,8 @@ export function decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs, beat
   // age limit to produce one. WHETHER THE WATCHDOG ACTS ON THIS AT ALL is not agreed (Aster yes, Orion no): it is one
   // stated option, `gatewayMaxAgeMs`, and without it the watchdog reads heartbeat and deadline only.
   if (gateway) { const g = readGateway(L, io, { runId, maxAgeMs: gateway.maxAgeMs, mem: gateway.mem });
-    if (g.ok) gateway.seenOk = true; else if (gateway.seenOk === true || mono - armedAt >= gateway.maxAgeMs) return { act: 'release', why: `the gateway check: ${g.why}` }; }
+    // the first good observation is SAID, in a file the drivers' enable gate reads: nothing is enabled before it (revision 26)
+    if (g.ok) { if (gateway.seenOk !== true) { try { io.write(F.gatewaySeen, JSON.stringify({ runId, seq: g.seq, at: io.now() })); gateway.seenOk = true; } catch { /* not said: not seen, and the enable gate stays shut */ } } } else if (gateway.seenOk === true || mono - armedAt >= gateway.maxAgeMs) return { act: 'release', why: `the gateway check: ${g.why}` }; }
   const hb = readJson(io, F.heartbeat), mine = hb && hb.runId === runId && Number.isFinite(hb.at), future = mine && hb.at > io.now() + 2000;
   if (mine && !future) { const key = `${hb.n ?? ''}:${hb.at}`; if (beat.key !== key) { beat.key = key; beat.seenAt = mono; } }
   if (beat.key === null || beat.key === undefined) return mono - armedAt >= heartbeatMaxMs ? { act: 'release', why: future ? 'the only heartbeat is stamped in the future' : 'no heartbeat of this run was ever written' } : { act: 'wait', why: 'no heartbeat yet' };

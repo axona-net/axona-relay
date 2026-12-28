@@ -69,5 +69,16 @@ console.log('test-write-drivers: the two drivers that write, on fakes');
   check('6 THE EMPTY RUN SEATS ONE SUBSCRIBER ON EACH SIDE AND WRITES NOTHING: both seated, no publish call; a dead token seats none; a token that dies after the first seat leaves B unseated and says stopped early; a seat refused or thrown is thrown with its side, and a throw on A never reaches B',
     order(w) === 'seatA seatB' && J(r.seated) === J({ A: true, B: true }) && r.stoppedEarly === false && dead.calls.length === 0 && r0.stoppedEarly === true && order(half) === 'seatA' && J(r1.seated) === J({ A: true, B: false }) && r1.stoppedEarly === true && f1 && f2 && order(threw) === 'seatA', order(w) + ' | ' + order(half) + ' | ' + order(threw));
 }
+{ // 7 the token's three answers, each honoured on its own (revision 26)
+  const mk = (tokOf) => { const w = world(); w.tok = tokOf(w); return w; };
+  // the check says clear, and by the time it has answered the token is no longer live
+  const flipped = mk((w) => { let live = true; return { live: () => live, check: async () => { live = false; return true; } }; }), rf = await flipped.d.writeEachSide({ runId: RID, writesPerSide: 2 }, flipped.tok), sf = await flipped.d.seatEachSide({}, flipped.tok);
+  // live and clear, and began() refuses
+  const refused = mk(() => ({ live: () => true, check: async () => true, began: () => false })), rr = await refused.d.writeEachSide({ runId: RID, writesPerSide: 2 }, refused.tok), sr = await refused.d.seatEachSide({}, refused.tok);
+  const ok = mk(() => { let n = 0; const t = { live: () => true, check: async () => true, began: () => { n++; return true; }, n: () => n }; return t; }), ro = await ok.d.writeEachSide({ runId: RID, writesPerSide: 2 }, ok.tok);
+  check('7 A CHECK THAT SAYS CLEAR IS NOT ENOUGH BY ITSELF: if the token stops being live while the check is being answered, nothing is published and nobody is seated. If began() refuses, nothing is published and nobody is seated. With all three saying yes, four writes go out and began() was called four times',
+    flipped.calls.length === 0 && rf.stoppedEarly === true && sf.stoppedEarly === true && refused.calls.length === 0 && rr.stoppedEarly === true && sr.stoppedEarly === true && order(ok) === 'A1 B1 A2 B2' && ok.tok.n() === 4 && ro.stoppedEarly === false,
+    J([flipped.calls.length, rf.stoppedEarly, refused.calls.length, rr.stoppedEarly, order(ok), ok.tok.n()]));
+}
 console.log(`\ntest-write-drivers: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

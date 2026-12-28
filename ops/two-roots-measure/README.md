@@ -1069,3 +1069,21 @@ release: 250 ms with the watchdog acting (its poll and six acknowledgements); 62
 and the controller one second into a 60 s call. Those are fake-clock figures for the two designs, not timings of a Mac.
 
 TRIAL RULE, not agreed either: any ping lost in a burst of ten is a failure.
+
+## Revision 26: the token after an await; exact gateway evidence; the watchdog sees first
+
+Aster 53476343, f757cd2f. SETTLED BY BOTH REVIEWERS for run 0 planning: the watchdog reads the gateway (option ON),
+any ping lost in ten stops, a completed observation is at most 30 s old.
+
+**The token.** A latch answer can come back after the clean-up began, or after the call that asked was abandoned at its
+bound. `tok.check()` reads the phase and the kept release again AFTER its await; `tok.began()` returns false and counts
+nothing unless the run is live at that instant; the write drivers and the reader driver read `tok.live()` again after
+the check and honour a `began()` that refuses. Each of the three is tested apart.
+
+**Gateway evidence.** Counts must be exact: eleven received of ten sent is a failure at the monitor and at the reader.
+One seq is one observation: a reader that accepted a seq refuses any other text under it, so a new finish time does
+not refresh its age. The unchanged status rereads ok and goes on ageing.
+
+**The watchdog sees first.** When the watchdog's gateway option is on, its first good reading is written to
+`watchdog-gateway-seen.json`. Drivers told the age limit refuse every enable until that file names this run. So the
+allowance the watchdog gives a first observation has ended before any cut can be live.

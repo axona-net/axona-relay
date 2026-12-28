@@ -62,6 +62,7 @@ export function makeGatewayMonitor({ L, runId, io, ping, burst = BURST }) {
       catch (e) { why = `the burst could not be run (${String(e?.message || e).slice(0, 60)})`; }
       if (why === null && sent !== burst) why = `the burst sent ${sent} of ${burst}`;
       if (why === null && received < sent) why = `${sent - received} of ${sent} pings were lost`;
+      if (why === null && received !== sent) why = `the counts contradict each other: ${received} received of ${sent} sent`;   // revision 26: exact counts
       const finishedAt = io.now();
       if (why !== null && firstFailure === null) firstFailure = { seq: n, at: finishedAt, sent, received, why };
       last = { runId, seq: n, startedAt, finishedAt, sent, received, ok: why === null, firstFailure };
@@ -90,10 +91,13 @@ export function readGateway(L, io, { runId, maxAgeMs, mem = null, burst = BURST,
   const now = io.now();
   if (s.finishedAt > now + futureSlackMs || s.startedAt > now + futureSlackMs) return { ok: false, why: 'the gateway status is stamped in the future' };
   if (mem && Number.isInteger(mem.seq) && (s.seq < mem.seq || s.finishedAt < mem.finishedAt)) return { ok: false, why: `the gateway status went backwards (seq ${s.seq} after ${mem.seq})` };
+  // ONE SEQ IS ONE OBSERVATION (revision 26; Aster f757cd2f): a status under a seq this reader has already accepted must be
+  // that same text. A new finish time on it is not a new observation, and its age is not refreshed.
+  if (mem && Number.isInteger(mem.seq) && s.seq === mem.seq && typeof mem.text === 'string' && text !== mem.text) return { ok: false, why: `the gateway status changed under the same seq (${s.seq})` };
   if (s.firstFailure !== null && s.firstFailure !== undefined) return { ok: false, why: `the gateway check failed at burst ${s.firstFailure.seq ?? '?'}: ${s.firstFailure.why ?? 'no reason given'}` };
-  if (s.received < s.sent || s.ok !== true) return { ok: false, why: `the gateway check lost ${s.sent - s.received} of ${s.sent} pings` };
+  if (s.received !== s.sent || s.ok !== true) return { ok: false, why: s.received > s.sent ? `the gateway check's counts contradict each other: ${s.received} received of ${s.sent} sent` : `the gateway check lost ${s.sent - s.received} of ${s.sent} pings` };
   if (now - s.finishedAt > maxAgeMs) return { ok: false, why: `the last completed gateway check is ${now - s.finishedAt} ms old (limit ${maxAgeMs})` };
-  if (mem) { mem.seq = s.seq; mem.finishedAt = s.finishedAt; }
+  if (mem) { mem.seq = s.seq; mem.finishedAt = s.finishedAt; mem.text = text; }
   return { ok: true, seq: s.seq, finishedAt: s.finishedAt };
 }
 
