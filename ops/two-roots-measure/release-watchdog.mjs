@@ -46,6 +46,7 @@
 // =====================================================================
 import { createHash } from 'node:crypto';
 import { releasedMarker } from './run-files.mjs';
+import { readGateway } from './gateway-monitor.mjs';
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const SIDES = ['A', 'B'];
@@ -86,11 +87,17 @@ export function releaseVerified(L, io, runId) {
  * One look. `beat` is the watcher's own memory of the heartbeat: { key, seenAt } on the monotonic clock. Returns { act, why }.
  * A heartbeat is FRESH while its content changes. Its own stamp is read only to refuse one from the future.
  */
-export function decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs, beat }) {
+export function decide(L, io, { runId, armedAt, deadlineAt, heartbeatMaxMs, beat, gateway = null }) {
   const F = watchdogFiles(L), mono = io.mono ? io.mono() : io.now();
   const dis = readJson(io, F.disarm);
   if (dis && dis.runId === runId && releaseVerified(L, io, runId)) return { act: 'disarmed', why: 'disarmed: every control disabled and acknowledged by every slot' };
   if (mono >= deadlineAt) return { act: 'release', why: 'the deadline has passed' };
+  // THE GATEWAY (revision 25), only when the watchdog is told an age limit. A check that failed, or cannot be known,
+  // releases while the controller may be blocked in a call. Before the first good observation the monitor is given the
+  // age limit to produce one. WHETHER THE WATCHDOG ACTS ON THIS AT ALL is not agreed (Aster yes, Orion no): it is one
+  // stated option, `gatewayMaxAgeMs`, and without it the watchdog reads heartbeat and deadline only.
+  if (gateway) { const g = readGateway(L, io, { runId, maxAgeMs: gateway.maxAgeMs, mem: gateway.mem });
+    if (g.ok) gateway.seenOk = true; else if (gateway.seenOk === true || mono - armedAt >= gateway.maxAgeMs) return { act: 'release', why: `the gateway check: ${g.why}` }; }
   const hb = readJson(io, F.heartbeat), mine = hb && hb.runId === runId && Number.isFinite(hb.at), future = mine && hb.at > io.now() + 2000;
   if (mine && !future) { const key = `${hb.n ?? ''}:${hb.at}`; if (beat.key !== key) { beat.key = key; beat.seenAt = mono; } }
   if (beat.key === null || beat.key === undefined) return mono - armedAt >= heartbeatMaxMs ? { act: 'release', why: future ? 'the only heartbeat is stamped in the future' : 'no heartbeat of this run was ever written' } : { act: 'wait', why: 'no heartbeat yet' };
@@ -137,13 +144,15 @@ export async function releaseAll(L, io, { runId, why, giveUpMs, pollMs = 250 }) 
  * The loop. Ends as { ended: 'disarmed' } or { ended: 'released', report }. Every number must be given.
  * deadlineAt is on the wall clock (the controller's start plus the run's expiry); it is turned into monotonic time once, here.
  */
-export async function runWatchdog(L, io, { runId, deadlineAt, heartbeatMaxMs, giveUpMs, pollMs = 1000 }) {
+export async function runWatchdog(L, io, { runId, deadlineAt, heartbeatMaxMs, giveUpMs, pollMs = 1000, gatewayMaxAgeMs = undefined }) {
   if (typeof runId !== 'string' || !runId) throw new Error('release-watchdog: no run id');
   for (const [k, v] of Object.entries({ deadlineAt, heartbeatMaxMs, giveUpMs })) if (!Number.isFinite(v) || v <= 0) throw new Error(`release-watchdog: ${k} is not stated`);
   if (!(pollMs > 0 && pollMs <= 1000)) throw new Error('release-watchdog: it must look at least once a second');
+  if (gatewayMaxAgeMs !== undefined && !(Number.isFinite(gatewayMaxAgeMs) && gatewayMaxAgeMs > 0)) throw new Error('release-watchdog: the gateway age limit is not a number');
+  const gateway = gatewayMaxAgeMs === undefined ? null : { maxAgeMs: gatewayMaxAgeMs, mem: { seq: null, finishedAt: null }, seenOk: false };
   const mono = () => (io.mono ? io.mono() : io.now()), armedAt = mono(), deadlineMono = armedAt + Math.max(0, deadlineAt - io.now()), beat = { key: null, seenAt: armedAt };
   for (;;) {
-    const d = decide(L, io, { runId, armedAt, deadlineAt: deadlineMono, heartbeatMaxMs, beat });
+    const d = decide(L, io, { runId, armedAt, deadlineAt: deadlineMono, heartbeatMaxMs, beat, gateway });
     if (d.act === 'disarmed') return { ended: 'disarmed', why: d.why };
     if (d.act === 'release') return { ended: 'released', report: await releaseAll(L, io, { runId, why: d.why, giveUpMs }) };
     await io.sleep(pollMs);

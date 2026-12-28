@@ -25,6 +25,7 @@
 // A WRITE is committed only if the token still says live() at that moment.
 // =====================================================================
 import { createHash } from 'node:crypto';
+import { readGateway } from './gateway-monitor.mjs';
 
 export const sha = (text) => createHash('sha256').update(text).digest('hex');
 // THE RELEASE LATCH (Aster ea170ced). Once the release watchdog has written this file for a run, that run's drivers write no
@@ -90,7 +91,10 @@ async function linkAcked(L, io, { written, runId, sideOf, timeoutMs, pollMs = 25
  * The controller's link drivers over the run's files. roster: [{ name, id, side }] with full node ids, from preflight.
  * A cut writes, for each side, the node ids of the OTHER side.
  */
-export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250 }) {
+export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250, gatewayMaxAgeMs = undefined }) {
+  // NO ENABLE WITHOUT A FRESH TEN OF TEN OF THIS RUN (revision 25; Aster 06a39ae2), when the drivers are told the limit.
+  const gwMem = { seq: null, finishedAt: null };
+  const gatewayRefused = () => { if (gatewayMaxAgeMs === undefined) return null; const g = readGateway(L, io, { runId, maxAgeMs: gatewayMaxAgeMs, mem: gwMem }); return g.ok ? null : `${g.why}: no enabled control is written`; };
   const state = { written: null, fault: null };                       // link: per side { digest, at, enabled, cutNodes }; fault: { digest, at, enabled }
   const sideOf = (slot) => roster.find((r) => r.name === slot)?.side ?? null;
   const other = (side) => roster.filter((r) => r.side !== side).map((r) => r.id);
@@ -102,7 +106,7 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     async challenge(nonce) { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId, challenge: nonce })); const a = await acked(w); return { ...a, challenge: nonce, forSlot: (slot) => ({ path: L.linkControl(sideOf(slot)), digest: w[sideOf(slot)].digest, challenge: nonce }) }; },
     /** The controller's latch driver: false ONLY while the marker is confirmed absent; { why } as the watchdog wrote it once released; { why, unreadable: true } when the marker cannot be read. It does not throw. */
     async released() { const l = readLatch(L, io, runId); if (l.state === 'absent') return false; if (l.state === 'unreadable') return { why: l.problem, unreadable: true }; return { why: l.why, at: l.at }; },
-    async linkCut(run, tok) { const no = enableRefused(L, io, runId); if (no) return { acknowledged: false, problem: no }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
+    async linkCut(run, tok) { const no = enableRefused(L, io, runId) ?? gatewayRefused(); if (no) return { acknowledged: false, problem: no }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
     async linkRelease() { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId })); const a = await acked(w); return a.acknowledged ? { acknowledged: true, assisted: false } : a; },
     /** During the hold: is each side's control still the text this module wrote, and does every relay still report reading it? */
     async controlCheck() {
@@ -118,7 +122,7 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     /** Write the enabled frame control. Throws unless six of six report reading THIS text. `cfg` is the controller's (fault, topics, syncTrace). */
     async setControl(cfg, tok) {
       if (tok && !tok.live()) throw new Error('the clean-up had begun: the frame control was not written');
-      const no = enableRefused(L, io, runId); if (no) throw new Error(no);
+      const no = enableRefused(L, io, runId) ?? gatewayRefused(); if (no) throw new Error(no);
       const text = JSON.stringify({ ...cfg, enabled: true, runId, peers: roster.map((r) => r.id) }), at = io.now(); io.write(L.faultControl, text); state.fault = { digest: sha(text), at, enabled: true };
       const a = await faultAcked(L, io, { w: state.fault, runId, timeoutMs: ackMs, pollMs }); if (!a.acknowledged) throw new Error('frame control not acknowledged: ' + a.problem);
       return a;

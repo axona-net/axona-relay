@@ -1043,3 +1043,29 @@ is reported false, the reader's root is unknown, and `roleEventsMalformed` says 
 over `maxGapMs`. It is NOT a span between the first and last answer: a census that takes 1.9 s gives three answers
 whose first-to-last span is 3.9 s, and that is a watched window, because no stretch from the departure on went longer
 than 2.5 s unanswered.
+
+## The gateway monitor (revision 25)
+
+Stopping condition 3 asks whether this Mac still reaches its gateway. The controller cannot ask while one of its calls
+is blocked, for up to 60 s. `gateway-monitor.mjs` is the piece that asks on its own clock. NOTHING STARTS IT.
+
+It owns no control. One observation is one COMPLETED burst of ten, published by write-then-rename: run id, seq, start,
+finish, counts, and a STICKY first failure that a later good burst cannot erase. `readGateway` answers ok only for a
+status of this run that is complete, not from the future, finished at most `maxAgeMs` ago, not behind what that
+reader last saw, lost nothing, and carries no first failure. 30 s is the maximum age of a completed observation, not
+the sleep between bursts (`cycleFits` checks stated numbers). The monitor will not stop until the release is shown.
+
+Three readers, each told the age limit or not:
+- the controller's stop check (`gatewayStop`): unknown is a stop, as for the latch;
+- the drivers' enable gate (`makeDrivers({ gatewayMaxAgeMs })`): no enabled control without a fresh ten of ten of this
+  run; the disables always write;
+- the release watchdog (`runWatchdog({ gatewayMaxAgeMs })`): a failed or unknown check releases, after allowing the
+  age limit for a first observation.
+
+THE THIRD IS NOT AGREED. Aster: the watchdog must act, or a blocked controller leaves the cut up. Orion: it must not,
+or one dropped ping trips a latch that cannot be undone. It is one option; without it the watchdog reads heartbeat and
+deadline only. Measured on the fake clock in `test-gateway-wiring.mjs`, from the publication of a failed burst to the
+release: 250 ms with the watchdog acting (its poll and six acknowledgements); 62.5 s with only the stop check acting
+and the controller one second into a 60 s call. Those are fake-clock figures for the two designs, not timings of a Mac.
+
+TRIAL RULE, not agreed either: any ping lost in a burst of ten is a failure.
