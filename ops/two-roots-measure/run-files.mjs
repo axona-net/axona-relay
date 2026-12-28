@@ -98,7 +98,8 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     // and the release watchdog must have SEEN a good observation of this run (revision 26; Aster f757cd2f): the allowance it
     // gives a first observation is then over before any cut can be live
     let seen = null; try { seen = JSON.parse(io.read(`${L.dir}/watchdog-gateway-seen.json`)); } catch { seen = null; }
-    return seen && seen.runId === runId && Number.isInteger(seen.seq) && seen.seq <= g.seq ? null : 'the release watchdog has not seen a good gateway check of this run: no enabled control is written'; };
+    return seen && seen.runId === runId && Number.isInteger(seen.seq) && seen.seq >= 1 && seen.seq <= g.seq ? null :   // 1 <= seen.seq <= the observation on disk (revision 27; Aster 51e48155)
+       'the release watchdog has not seen a good gateway check of this run: no enabled control is written'; };
   const state = { written: null, fault: null };                       // link: per side { digest, at, enabled, cutNodes }; fault: { digest, at, enabled }
   const sideOf = (slot) => roster.find((r) => r.name === slot)?.side ?? null;
   const other = (side) => roster.filter((r) => r.side !== side).map((r) => r.id);

@@ -1087,3 +1087,7 @@ not refresh its age. The unchanged status rereads ok and goes on ageing.
 **The watchdog sees first.** When the watchdog's gateway option is on, its first good reading is written to
 `watchdog-gateway-seen.json`. Drivers told the age limit refuse every enable until that file names this run. So the
 allowance the watchdog gives a first observation has ended before any cut can be live.
+
+**Revision 27.** The watchdog's marker must carry a sequence number that a watchdog can have seen: a whole number,
+at least 1, and not ahead of the observation on disk. 0, a negative, a fraction and a number ahead are each refused
+(Aster 51e48155). The disables still write.
