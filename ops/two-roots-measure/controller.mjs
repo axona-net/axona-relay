@@ -355,7 +355,8 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
       if (why === null) {
         if (!Array.isArray(m.missing) || !Array.isArray(m.oneSided)) why = 'the mesh before the cut contradicts itself: it says complete and gave no list of the pairs that are missing or one-sided';
         else if (m.missing.length || m.oneSided.length) why = `the mesh before the cut contradicts itself: it says ${m.mutual} of ${m.crossPairs} pairs and complete, and names ${m.missing.length} pair(s) listed by neither end and ${m.oneSided.length} one-sided`;
-        else if (m.pairs !== undefined) {
+        else if (run.gate === true && (m.pairs === undefined || m.pairs === null)) why = 'the mesh before the cut gave no pair observations: a gated run needs each of them, not their count';   // revision 23
+        else if (m.pairs !== undefined && m.pairs !== null) {
           const slot = (v) => (typeof v === 'string' && v ? v : null);
           if (!Array.isArray(m.pairs) || m.pairs.length !== m.crossPairs) why = `the mesh before the cut contradicts itself: it says ${m.crossPairs} pairs and gave ${Array.isArray(m.pairs) ? m.pairs.length : 'no list of'} pair observations`;
           else if (m.pairs.some((p) => slot(p?.a) === null || slot(p?.b) === null) || new Set(m.pairs.map((p) => `${p.a}|${p.b}`)).size !== m.pairs.length) why = 'the mesh before the cut contradicts itself: its pair observations are not distinct named pairs';

@@ -1011,3 +1011,7 @@ The census driver now returns one observation per cross-group pair (`pairs: [{ a
 When an answer carries them the controller checks them (as many distinct pairs as the roster has, each true from both
 ends) and keeps them in the report as `meshBefore.pairs`. An answer without them still clears and the report says
 `pairs: null`: the controller does not yet REQUIRE the observations, and a sheet for a real run should.
+
+**Revision 23.** On a GATED run the mesh answer must carry its nine pair observations. An answer with the count, the
+two empty lists and "complete" and no observations ends as `no-mesh` with nothing written. An ungated run is unchanged.
+The test fakes now answer with nine observations.
