@@ -171,7 +171,7 @@ export {
 } from './bridgeReturn.js';
 export {
   buildEnvelope,
-  verifyEnvelope,
+  verifyEnvelope, verifyDelivered,
   computeMsgId,
   checkFreshness,
   ENVELOPE_DOMAIN,

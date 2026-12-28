@@ -6383,7 +6383,7 @@ export class AxonaPeer extends DHT {
     // has serialized it onto the topic timeline, and THAT stamp is what apps must
     // order + replay (`since`) by. (Kills carry the same stamp — see the delete
     // branch above.) Guarded so a missing stamp never clobbers ts with undefined.
-    if (Number.isFinite(publishTs)) envelope.ts = publishTs;
+    if (envelope.topic !== null) { envelope.publisherTs = envelope.ts; envelope.publisherSeq = envelope.seq; } if (Number.isFinite(publishTs)) envelope.ts = publishTs;   // 4.177: BOTH publisher values kept together, before either restamp, so verifyDelivered(row) needs no pull (the synthetic fallback has none to keep)
     // The dense per-topic root counter (gap detection): env.seq jumps ⇒ a message
     // was missed. Guarded so a missing counter never clobbers with undefined.
     if (Number.isFinite(seq)) envelope.seq = seq;
