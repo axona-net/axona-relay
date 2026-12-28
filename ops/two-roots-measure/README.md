@@ -1015,3 +1015,31 @@ ends) and keeps them in the report as `meshBefore.pairs`. An answer without them
 **Revision 23.** On a GATED run the mesh answer must carry its nine pair observations. An answer with the count, the
 two empty lists and "complete" and no observations ends as `no-mesh` with nothing written. An ungated run is unchanged.
 The test fakes now answer with nine observations.
+
+## The latch before each operation, and observations bound to the roster (revision 24)
+
+Aster 830bcfcd, Orion 8cbb8a12.
+
+**R33, the latch before each operation.** `tok.live()` says only that the clean-up has not begun. The controller's
+token now also has `await tok.check()`: live, AND the release latch reads "not released", inside the time one call
+has. The write drivers ask it immediately before EACH publish and each seat; the reader driver asks it before the
+join and before the subscribe. Each then calls `tok.began()`. A release seen there stops the next operation, is kept,
+and ends the run as `watchdog-released` when the driver's call returns, even if the latch reads clear again later.
+Work already in flight is not undone and is counted: `writesBeforeRelease` is the operations begun before the release
+was seen, `writesAfterRelease` the ones begun after it, which must be 0. NOT covered: a real preload driver does not
+exist yet; when it does, each of its operations asks the same way.
+
+**R29, bound to the roster.** The nine pair observations must be the roster's nine pairs: `a` a relay of side A and
+`b` one of side B, each pair once. A name the roster does not have, a relay of the same side, or a pair given the
+other way round is refused before anything is written. The order of the rows does not matter.
+
+**The marker of another run.** `readLatch(L, io, runId)` reads a marker carrying another run's id, or an empty id, as
+`unreadable`: it closes this run and lends it no reason. The disables still write.
+
+**Role evidence.** A first link that carries a `roleEvents` field that is not a list is malformed: `roleEvidence`
+is reported false, the reader's root is unknown, and `roleEventsMalformed` says why.
+
+**What the 5 s after the departure measures.** From the confirmed departure, for 5 s, with no unanswered stretch
+over `maxGapMs`. It is NOT a span between the first and last answer: a census that takes 1.9 s gives three answers
+whose first-to-last span is 3.9 s, and that is a watched window, because no stretch from the departure on went longer
+than 2.5 s unanswered.

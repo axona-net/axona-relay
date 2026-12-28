@@ -260,7 +260,14 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   const m0 = mono(), bound = worstCaseMs(run), reserve = run.cleanupMs ?? 0, deadlineAt = m0 + bound - reserve;
   const due = (what) => { if (!(mono() <= deadlineAt)) throw new Deadline(what); };
   // R10: every call is kept until it settles. `tok.live()` is what a driver asks immediately before it writes.
-  let phase = 'run'; const open = new Set(), tok = { live: () => phase === 'run' };
+  // R33 (revision 24; Aster 830bcfcd). `tok.live()` says only that the clean-up has not begun. A driver that does several
+  // things in one call (a publish on each side, a seat on each side, the reader's join and its subscribe) asks
+  // `await tok.check()` immediately before EACH of them: it is live AND the release latch reads "not released", inside the
+  // time one call has. It then calls `tok.began()`. A release seen there is kept and ends the run when the call returns.
+  let phase = 'run', pendingRelease = null, opsBegun = 0, opsAfterRelease = 0;
+  const open = new Set(), tok = { live: () => phase === 'run',
+    check: async () => { if (phase !== 'run' || pendingRelease) return false; try { await latch(); return true; } catch (e) { if (e instanceof Released) { pendingRelease = e; return false; } throw e; } },
+    began: () => { if (pendingRelease) opsAfterRelease++; else opsBegun++; } };
   let readerState = 'not-called';                                       // R27: not-called | called | left | unverified
   const callMs = Number.isFinite(run.callMs) && run.callMs > 0 ? run.callMs : Infinity;
   // A call that WRITES (a control, a cut, a message, a reader node joining) is marked; one that only reads is not.
@@ -270,7 +277,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   const guard = async () => { if (stopped) throw new Stop(stopped); const at = mono(), g = at - lastStop; if (g > maxStopGap) maxStopGap = g; lastStop = at; const s = await one('the stop check', () => d.stopCheck()); const own = mono() - at; if (own > maxStopGap) maxStopGap = own;   // from one REQUEST to the next, the check's own time included
     if (s) { stopped = String(s); throw new Stop(stopped); } };   // R1
   // EVERY driver call of the measurement goes through here: a stop is asked first, and the bound is read after.
-  const ask = async (what, fn, writes = false) => { await guard(); if (writes) await latch(); due(what); const out = await one(what, fn, writes); due(what); return out; };
+  const ask = async (what, fn, writes = false) => { await guard(); if (writes) await latch(); due(what); const out = await one(what, fn, writes); if (pendingRelease) throw pendingRelease; due(what); return out; };
   const member = (id) => (Array.isArray(roster) ? roster.find((r) => r.id === id) ?? null : null);
   const unshort = (short) => { if (!Array.isArray(roster) || !isId(short) || short.length < 10) return null; const m = roster.filter((r) => r.id.startsWith(short)); return m.length === 1 ? m[0].id : null; };   // R12
   const removeControl = async () => { const c = await ask('the control removal', () => d.clearControl(), true); if (c?.acknowledged !== true) throw new Error('frame control removal not acknowledged: ' + (c?.problem ?? 'no acknowledgement')); frameTouched = false; rep.controlRemovedAt = now(); step('control removed'); };
@@ -364,6 +371,12 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
             if (vague) why = `the mesh before the cut: the observation of ${vague.a} and ${vague.b} does not say whether each end lists the other`;
             else if (hole) why = `the mesh before the cut contradicts itself: it says complete, and ${hole.a} and ${hole.b} are not listed from both ends`;
             else pairs = m.pairs.map((p) => ({ a: p.a, b: p.b, aListsB: true, bListsA: true })); }
+          // R29, bound to the roster (revision 24; Aster 830bcfcd): the nine are the roster's A x B, each once, `a` on side A and `b` on side B
+          if (why === null && pairs !== null && Array.isArray(roster)) {
+            const sideOfName = new Map(roster.map((r) => [r.name, r.side])), stray = pairs.find((p) => sideOfName.get(p.a) !== 'A' || sideOfName.get(p.b) !== 'B');
+            if (roster.some((r) => typeof r.name !== 'string' || !r.name)) why = 'the mesh before the cut cannot be bound to the roster: the roster names no slots';
+            else if (stray) why = `the mesh before the cut: the observation of ${stray.a} and ${stray.b} is not a pair of the roster (one relay of side A, then one of side B)`;
+          }
         }
       }
       if (why !== null) { rep.outcome = 'no-mesh'; rep.meshProblem = why; return rep; }
@@ -576,7 +589,7 @@ export async function runOne(run, d, { now = () => Date.now(), mono = () => perf
   } catch (e) {
     if (e instanceof Stop) { rep.outcome = 'stopped'; rep.stop = e.message; }
     else if (e instanceof ControlLost) { rep.outcome = 'control-lost'; rep.controlProblem = e.message; }
-    else if (e instanceof Released) { rep.priorOutcome = rep.outcome; rep.outcome = 'watchdog-released'; rep.watchdog = e.message; }
+    else if (e instanceof Released) { rep.priorOutcome = rep.outcome; rep.outcome = 'watchdog-released'; rep.watchdog = e.message; rep.writesBeforeRelease = opsBegun; rep.writesAfterRelease = opsAfterRelease; }   // operations a driver had begun when the release was seen, and after
     else if (e instanceof Foreign) { rep.outcome = 'foreign-root'; rep.rosterOk = false; rep.rosterProblem = e.message; }
     else if (e instanceof Deadline) { rep.priorOutcome = rep.outcome; rep.outcome = 'deadline'; rep.deadline = e.cap !== null ? `${e.message} did not answer inside the ${e.cap} ms a single call has` : `the run's bound of ${bound - reserve} ms passed at ${e.message}`; }
     else { rep.outcome = 'error'; rep.error = String(e?.message || e); }

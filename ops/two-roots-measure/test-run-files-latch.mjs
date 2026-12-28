@@ -22,7 +22,7 @@ const attempt = async (marker) => { const s = setup(marker); let cut = null, set
   const enabledWrites = s.writes.filter((w) => w.enabled === true).length;
   try { rel = await s.d.released(); } catch (e) { relThrew = String(e.message); }
   await s.d.linkRelease(); try { await s.d.clearControl(); } catch { /* unacknowledged here: no relay reads it */ }
-  return { cut, set, rel, relThrew, enabledWrites, disabledWrites: s.writes.filter((w) => w.enabled === false).length, latch: readLatch(s.L, s.io) }; };
+  return { cut, set, rel, relThrew, enabledWrites, disabledWrites: s.writes.filter((w) => w.enabled === false).length, latch: readLatch(s.L, s.io, RID) }; };
 console.log('test-run-files-latch: only a marker confirmed absent lets an enabled control be written');
 
 {
@@ -49,6 +49,15 @@ console.log('test-run-files-latch: only a marker confirmed absent lets an enable
   check('4 A RELEASE RECORD READS AS RELEASED, WITH THE WATCHDOG\'S REASON: both enables are refused as released, nothing enabled is written, the latch driver gives the reason and is not flagged unreadable, and the disables are written',
     rel.latch.state === 'released' && rel.enabledWrites === 0 && /released this run/.test(String(rel.cut?.problem)) && /released this run/.test(rel.set) && rel.rel?.why === 'the deadline passed' && rel.rel?.unreadable !== true && rel.disabledWrites === 3,
     J([rel.latch, rel.enabledWrites, rel.cut, rel.set, rel.rel, rel.disabledWrites]));
+}
+{
+  // revision 24 (Orion 8cbb8a12, Aster 830bcfcd): a marker of ANOTHER run, or with an empty run id, is not this run's release
+  const other = await attempt(JSON.stringify({ runId: 'o'.repeat(24), why: 'the deadline passed', at: 5 })), empty = await attempt(JSON.stringify({ runId: '', why: 'x', at: 5 }));
+  const eb = setup(JSON.stringify({ runId: '', why: 'x' })), emptyBare = readLatch(eb.L, eb.io);          // asked with no run id to compare: an empty id is still not a release
+  const all = [other, empty];
+  check('5 ANOTHER RUN\'S MARKER CLOSES THIS RUN WITHOUT LENDING IT A REASON: a marker carrying another run\'s id, and one with an empty id, read as unreadable, not as released. Both enables are refused, nothing enabled is written, the latch driver answers closed and unreadable and does NOT repeat the other run\'s reason, and the disables are still written',
+    all.every((x) => x.latch.state === 'unreadable' && x.enabledWrites === 0 && x.cut?.acknowledged === false && x.set !== 'wrote' && x.rel?.unreadable === true && !/deadline/.test(String(x.rel?.why)) && x.disabledWrites === 3) && /another run/.test(String(other.rel?.why)) && /another run/.test(String(other.cut?.problem)) && /another run/.test(other.set) && emptyBare.state === 'unreadable' && /names no run/.test(emptyBare.problem),
+    J(all.map((x) => [x.latch, x.enabledWrites, x.rel, x.disabledWrites])));
 }
 console.log(`\ntest-run-files-latch: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

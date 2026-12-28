@@ -35,18 +35,21 @@ export const releasedMarker = (L) => `${L.dir}/watchdog-released.json`;
 //   released    the file parses to a record with a run id: the watchdog's release, with its reason.
 //   unreadable  anything else: the read failed another way (an i/o error, no permission, an error with no code), or the text
 //               does not parse, or it parses to something that is not a release record. Unknown is not "not released".
-export function readLatch(L, io) {
+export function readLatch(L, io, runId = undefined) {
   let text;
   try { text = io.read(releasedMarker(L)); }
   catch (e) { return e?.code === 'ENOENT' ? { state: 'absent' } : { state: 'unreadable', problem: `the release marker could not be read (${String(e?.code || e?.message || e).slice(0, 60)})` }; }
   let m;
   try { m = JSON.parse(text); } catch { return { state: 'unreadable', problem: 'the release marker could not be read (its text does not parse)' }; }
   if (m === null || typeof m !== 'object' || Array.isArray(m) || typeof m.runId !== 'string') return { state: 'unreadable', problem: 'the release marker could not be read (it is not a release record)' };
+  // a marker that is not THIS run's closes the run and lends it no reason (revision 24; Orion 8cbb8a12, Aster 830bcfcd)
+  if (m.runId === '') return { state: 'unreadable', problem: 'the release marker could not be read (it names no run)' };
+  if (runId !== undefined && m.runId !== runId) return { state: 'unreadable', problem: 'the release marker could not be read as this run\'s (it is of another run)' };
   return { state: 'released', why: typeof m.why === 'string' ? m.why : 'the release watchdog released this run', at: m.at ?? null };
 }
 const RELEASED = 'the release watchdog has released this run: no enabled control is written';
 /** null when an enabled control may be written, else why not. */
-const enableRefused = (L, io) => { const l = readLatch(L, io); return l.state === 'absent' ? null : l.state === 'released' ? RELEASED : `${l.problem}: no enabled control is written`; };
+const enableRefused = (L, io, runId) => { const l = readLatch(L, io, runId); return l.state === 'absent' ? null : l.state === 'released' ? RELEASED : `${l.problem}: no enabled control is written`; };
 export const layout = (dir, slots) => ({ dir, slots: [...slots], manifest: `${dir}/manifest.json`, linkControl: (side) => `${dir}/link-control-${side}.json`, faultControl: `${dir}/fault-control.json`,
   linkStatus: (s) => `${dir}/${s}.link-status.json`, faultStatus: (s) => `${dir}/${s}.fault-status.json`, faultLog: (s) => `${dir}/${s}.fault.jsonl`, linkLog: (s) => `${dir}/${s}.link.jsonl`, obsLog: (s) => `${dir}/${s}.obs.jsonl` });
 
@@ -98,8 +101,8 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     /** Preflight: a disabled control per side, of this run, carrying a fresh challenge. Returns what preflight is told for each slot. */
     async challenge(nonce) { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId, challenge: nonce })); const a = await acked(w); return { ...a, challenge: nonce, forSlot: (slot) => ({ path: L.linkControl(sideOf(slot)), digest: w[sideOf(slot)].digest, challenge: nonce }) }; },
     /** The controller's latch driver: false ONLY while the marker is confirmed absent; { why } as the watchdog wrote it once released; { why, unreadable: true } when the marker cannot be read. It does not throw. */
-    async released() { const l = readLatch(L, io); if (l.state === 'absent') return false; if (l.state === 'unreadable') return { why: l.problem, unreadable: true }; return { why: l.why, at: l.at }; },
-    async linkCut(run, tok) { const no = enableRefused(L, io); if (no) return { acknowledged: false, problem: no }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
+    async released() { const l = readLatch(L, io, runId); if (l.state === 'absent') return false; if (l.state === 'unreadable') return { why: l.problem, unreadable: true }; return { why: l.why, at: l.at }; },
+    async linkCut(run, tok) { const no = enableRefused(L, io, runId); if (no) return { acknowledged: false, problem: no }; const w = writeBoth((side) => ({ enabled: true, cutNodes: other(side), runId }), tok); if (w === null) return { acknowledged: false, problem: 'the clean-up had begun: nothing was written' }; return acked(w); },
     async linkRelease() { const w = writeBoth(() => ({ enabled: false, cutNodes: [], runId })); const a = await acked(w); return a.acknowledged ? { acknowledged: true, assisted: false } : a; },
     /** During the hold: is each side's control still the text this module wrote, and does every relay still report reading it? */
     async controlCheck() {
@@ -115,7 +118,7 @@ export function makeDrivers(L, io, { runId, roster, ackMs = 10_000, pollMs = 250
     /** Write the enabled frame control. Throws unless six of six report reading THIS text. `cfg` is the controller's (fault, topics, syncTrace). */
     async setControl(cfg, tok) {
       if (tok && !tok.live()) throw new Error('the clean-up had begun: the frame control was not written');
-      const no = enableRefused(L, io); if (no) throw new Error(no);
+      const no = enableRefused(L, io, runId); if (no) throw new Error(no);
       const text = JSON.stringify({ ...cfg, enabled: true, runId, peers: roster.map((r) => r.id) }), at = io.now(); io.write(L.faultControl, text); state.fault = { digest: sha(text), at, enabled: true };
       const a = await faultAcked(L, io, { w: state.fault, runId, timeoutMs: ackMs, pollMs }); if (!a.acknowledged) throw new Error('frame control not acknowledged: ' + a.problem);
       return a;

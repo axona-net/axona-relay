@@ -12,7 +12,7 @@ const world = (o = {}) => {
   w.sleep = (ms) => new Promise((res) => { w.timers.push({ at: w.t + Math.max(0, ms), res }); });
   w.step = () => { if (!w.timers.length) return false; w.timers.sort((a, b) => a.at - b.at); const x = w.timers.shift(); w.t = Math.max(w.t, x.at); pump(); x.res(); return true; };
   const deliver = o.deliver ?? EXP.map((id) => [1200, id]);
-  w.tok = { live: () => w.live(w) };
+  w.tok = { live: () => w.live(w), ...(o.check ? { check: async () => { w.calls.push('check'); return o.check(w); }, began: () => { w.began = (w.began ?? 0) + 1; } } : {}) };
   let on = null;
   function pump() { if (on && w.subAt !== null && !w.left) for (const [at, id] of deliver.slice(w.sent)) { if (w.t - w.subAt >= at) { on(id); w.sent++; } else break; } }
   w.reader = { describe: async () => { w.calls.push('describe'); return 'describe' in o ? o.describe : { rank: 7, serves: false, sameRegion: true, fullMesh: true }; },
@@ -142,6 +142,22 @@ console.log('test-reader-driver: the reader\'s reconciliation, on fakes');
   check('14 A STOP DURING THE JOIN IS HEEDED BEFORE THE SUBSCRIBE, AND THE READER STILL LEAVES: a token that dies while the reader joins, or while its first link is read, means no subscribe is made (and, when it died during the join, the first link is not asked for either); the reader is asked to leave and the result says joined, stopped early, left. If it will not leave, that is thrown as before',
     [inJoin, inLink].every((x) => x.r !== null && x.r.joined === true && x.r.stoppedEarly === true && x.r.left === true && !x.w.calls.includes('subscribe') && x.w.calls.includes('leave') && !gate(x.r)) && !inJoin.w.calls.includes('firstLink') && inLink.w.calls.includes('firstLink') && stuck.r === null && /did not leave/.test(String(stuck.err)) && stuck.e0?.readerLeft === false,
     J([[inJoin.r, inJoin.w.calls], [inLink.r, inLink.w.calls], [stuck.err]]));
+}
+{ // 15 malformed role evidence (Aster 830bcfcd)
+  const str = await run({ firstLink: { roleEvidence: true, roleEvents: 'none' } }), obj = await run({ firstLink: { roleEvidence: true, roleEvents: { isRoot: false } } }), nul = await run({ firstLink: { roleEvidence: true, roleEvents: null } });
+  const inner = await run({ firstLink: { roleEvidence: true, roleEvents: [{ isRoot: false }, 'x'] } }), absent = await run({ firstLink: { roleEvidence: true } });
+  const shut = (x) => x.r !== null && !gate(x.r) && x.r.roleEvidence === false && x.r.readerHeldRoot === null && x.r.roleEventsMalformed === true;
+  check('15 ROLE EVIDENCE THAT IS NOT A LIST IS NOT EVIDENCE: a first link that says it has role evidence and gives a string, an object or null where the event list should be is reported with roleEvidence false, the reader\'s root unknown, and the gate shut. A list with an entry that is not an event leaves the root unknown too. A first link with NO event field at all is unchanged: the gate opens',
+    shut(str) && shut(obj) && shut(nul) && inner.r.readerHeldRoot === null && !gate(inner.r) && gate(absent.r) && absent.r.roleEventsMalformed === false,
+    J([str, obj, nul, inner, absent].map((x) => x.r && [x.r.roleEvidence, x.r.readerHeldRoot, x.r.roleEventsMalformed ?? null, gate(x.r)])));
+}
+{ // 16 the latch, where the token can ask it (revision 24)
+  const clearAll = await run({ check: () => true }), beforeJoin = await run({ check: () => false }), beforeSub = await run({ check: (w) => !w.calls.includes('join') });
+  check('16 THE RELEASE IS ASKED IMMEDIATELY BEFORE THE JOIN AND BEFORE THE SUBSCRIBE: with a token that can ask the latch and is answered "clear" both times, the reconciliation opens as before and reports two operations begun. Answered "released" before the join, the reader never joins and nothing is left to leave. Answered "released" before the subscribe, the reader has joined, does not subscribe, and LEAVES',
+    gate(clearAll.r) && clearAll.w.began === 2 && clearAll.w.calls.filter((c) => c === 'check').length === 2 && clearAll.w.calls.indexOf('check') < clearAll.w.calls.indexOf('join')
+      && beforeJoin.r?.joined === false && beforeJoin.r?.stoppedEarly === true && !beforeJoin.w.calls.includes('join') && !beforeJoin.w.calls.includes('leave') && (beforeJoin.w.began ?? 0) === 0
+      && beforeSub.r?.joined === true && beforeSub.r?.stoppedEarly === true && beforeSub.r?.left === true && !beforeSub.w.calls.includes('subscribe') && beforeSub.w.calls.includes('leave') && beforeSub.w.began === 1,
+    J([[clearAll.w.calls, clearAll.w.began], [beforeJoin.r, beforeJoin.w.calls, beforeJoin.err], [beforeSub.r, beforeSub.w.calls]]));
 }
 console.log(`\ntest-reader-driver: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

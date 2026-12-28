@@ -90,17 +90,23 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
     const startSampler = () => { sampling = true; loop = (async () => { while (sampling) { await sample(); if (!sampling) break; await sleep(pollMs); } })(); };
 
     const want = new Set(expected), counts = new Map(), firstAt = new Map();
-    let t0 = null, lastNeededAt = null, main = null, mainErr = null, left = false, leaveErr = null, attempted = false, closed = false, cancelled = false, rootEvent = false;
+    let t0 = null, lastNeededAt = null, main = null, mainErr = null, left = false, leaveErr = null, attempted = false, closed = false, cancelled = false, rootEvent = false, eventsMalformed = false;
     const CANCEL = Symbol('cancel');
     try {
+      if (typeof tok.check === 'function' && (await tok.check()) !== true) throw CANCEL;   // revision 24: the latch, immediately before the join
+      if (typeof tok.began === 'function') tok.began();
       attempted = true;
       if ((await reader.join()) !== true) throw new Error('reconcile: the reader did not join');
       if (tok.live() !== true) throw CANCEL;                           // the stop arrived while the reader was joining
       const winnerAtJoin = winnerOf(await sample());
       startSampler();
-      const fl = await reader.firstLink(), roleEvidence = fl?.roleEvidence === true, roleEvents = Array.isArray(fl?.roleEvents) ? fl.roleEvents.slice() : null;
+      // role evidence that carries an event field which is not a list is not evidence (revision 24; Aster 830bcfcd)
+      const fl = await reader.firstLink(), malformed = fl !== null && typeof fl === 'object' && 'roleEvents' in fl && !Array.isArray(fl.roleEvents);
+      const roleEvidence = fl?.roleEvidence === true && !malformed, roleEvents = Array.isArray(fl?.roleEvents) ? fl.roleEvents.slice() : null;
+      if (malformed) { seen.unknown = true; eventsMalformed = true; }
       if (roleEvents !== null) for (const e of roleEvents) { if (e?.isRoot === true) { seen.readerHeld = true; rootEvent = true; } else if (e?.isRoot !== false) seen.unknown = true; }
-      if (tok.live() !== true) throw CANCEL;
+      if (tok.live() !== true || (typeof tok.check === 'function' && (await tok.check()) !== true)) throw CANCEL;   // and immediately before the subscribe
+      if (typeof tok.began === 'function') tok.began();
       t0 = now();
       await reader.subscribe((id) => { if (closed) return; const t = now(); counts.set(id, (counts.get(id) || 0) + 1); if (!firstAt.has(id)) { firstAt.set(id, t); if (lastNeededAt === null && want.has(id) && expected.every((k) => firstAt.has(k))) lastNeededAt = t; } });
       // until 5 s have passed since the last required first delivery; or, with the replay unfinished, until the budget is spent
@@ -110,6 +116,7 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
       main = { winnerAtJoin, winnerAtExit, held, roleEvidence, roleEvents };
     } catch (e) { if (e === CANCEL) cancelled = true; else mainErr = e; }
     // TEARDOWN, whatever happened above: the reader is asked to leave once a join was attempted, and the sampler runs until it has.
+    if (cancelled && !attempted) return { joined: false, stoppedEarly: true, ...facts };   // the release was seen before the join: nothing joined, nothing to leave
     if (attempted) { try { left = (await reader.leave()) === true; } catch (e) { left = false; leaveErr = e; } }
     closed = true;                                                    // the reader has left (or would not): nothing delivered from here on is its replay
     sampling = false; await loop;
@@ -139,7 +146,7 @@ export function makeReconcile({ reader, roots, winnerIds, now = () => performanc
       exactUnion: held !== null && held.length === want.size && new Set(held).size === held.length && held.every((k) => want.has(k)), unionSource: held !== null ? 'winner' : 'not-read', winnerHolds: held !== null ? held.length : null,
       ...facts, fullIds: expected.every((k) => MSG.test(k)) && [...counts.keys()].every((k) => MSG.test(k)), roleEvidence: main.roleEvidence, roleEvents: main.roleEvents, winnerAtJoin: main.winnerAtJoin, winnerAtExit: main.winnerAtExit,
       // steady: every sample, from the join until after the departure, named the one survivor. null: told no survivor, or a sample could not be read.
-      winnerSteady: survivor === null || seen.unknown || after.unknown ? null : !(seen.other || after.other), samples: seen.n, samplesAfter: after.n, samplesAfterOk: after.ok, afterSpanMs: after.ok >= 1 ? after.lastOkAt - after.firstOkAt : null, afterMaxGapMs: after.ok >= 1 ? after.maxGap : null, afterSufficient, readerRootEvent: rootEvent,
+      winnerSteady: survivor === null || seen.unknown || after.unknown ? null : !(seen.other || after.other), samples: seen.n, samplesAfter: after.n, samplesAfterOk: after.ok, afterSpanMs: after.ok >= 1 ? after.lastOkAt - after.firstOkAt : null, afterMaxGapMs: after.ok >= 1 ? after.maxGap : null, afterSufficient, readerRootEvent: rootEvent, roleEventsMalformed: eventsMalformed,
       readerHeldRoot: seen.unknown && !seen.readerHeld ? null : seen.readerHeld, rootsDuringReplay: count(seen), rootsAfterReader: count(after) };
   };
 }

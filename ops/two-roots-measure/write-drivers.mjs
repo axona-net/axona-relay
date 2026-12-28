@@ -24,7 +24,9 @@ const SIDES = ['A', 'B'];
 
 export function makeWriters({ sides }) {
   for (const s of SIDES) if (typeof sides?.[s]?.publish !== 'function' || typeof sides?.[s]?.seat !== 'function') throw new Error(`makeWriters: side ${s} needs publish and seat`);
-  const live = (tok) => typeof tok?.live === 'function' && tok.live() === true;
+  // Before EACH operation: the token is live, and, where the token can ask it, the release latch reads "not released"
+  // (revision 24). `began()` tells the controller that one more operation was started.
+  const clear = async (tok) => { if (typeof tok?.live !== 'function' || tok.live() !== true) return false; if (typeof tok.check === 'function' && (await tok.check()) !== true) return false; if (typeof tok.began === 'function') tok.began(); return true; };
 
   /** run.writesPerSide writes on each side, A1 B1 A2 B2 ... Returns { keys, bySide: { A, B }, stoppedEarly }. */
   async function writeEachSide(run, tok) {
@@ -33,7 +35,7 @@ export function makeWriters({ sides }) {
     if (typeof run?.runId !== 'string' || !run.runId) throw new Error('writeEachSide: the run has no id');
     const bySide = { A: [], B: [] }, seen = new Set(); let stoppedEarly = false;
     outer: for (let i = 1; i <= n; i++) for (const s of SIDES) {
-      if (!live(tok)) { stoppedEarly = true; break outer; }
+      if (!(await clear(tok))) { stoppedEarly = true; break outer; }
       let r; try { r = await sides[s].publish({ kind: 'two-roots-write', runId: run.runId, side: s, n: i }); } catch (e) { throw new Error(`write ${i} on side ${s} threw (${String(e?.message || e).slice(0, 80)})`); }
       if (typeof r?.msgId !== 'string' || !MSG.test(r.msgId)) throw new Error(`write ${i} on side ${s} returned no full message id`);
       if (r.confirmed !== true) throw new Error(`write ${i} on side ${s} was not confirmed: it may or may not have landed`);
@@ -47,7 +49,7 @@ export function makeWriters({ sides }) {
   async function seatEachSide(run, tok) {
     const seated = { A: false, B: false }; let stoppedEarly = false;
     for (const s of SIDES) {
-      if (!live(tok)) { stoppedEarly = true; break; }
+      if (!(await clear(tok))) { stoppedEarly = true; break; }
       let ok; try { ok = await sides[s].seat(); } catch (e) { throw new Error(`the seat on side ${s} threw (${String(e?.message || e).slice(0, 80)})`); }
       if (ok !== true) throw new Error(`the seat on side ${s} was not taken`);
       seated[s] = true;

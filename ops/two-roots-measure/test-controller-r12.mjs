@@ -58,5 +58,15 @@ console.log('test-controller-r12: the mesh before the cut');
     [none, nul].every((x) => x.r.outcome === 'no-mesh' && /no pair observations/.test(String(x.r.meshProblem)) && wrote(x.x).length === 0 && x.out.clearance.ok === false) && withPairs.out.clearance.ok === true && withPairs.r.meshBefore?.pairs?.length === 9,
     J([[none.r.outcome, none.r.meshProblem ?? null, wrote(none.x).length], [nul.r.outcome, nul.r.meshProblem ?? null], [withPairs.out.clearance.ok, withPairs.r.meshBefore?.pairs?.length ?? null]]));
 }
+{
+  // revision 24 (Aster 830bcfcd): the nine observations are OF THE ROSTER's nine pairs, not nine distinct strings
+  const swap = (i, ch) => ({ ...FULL, pairs: FULL.pairs.map((p, j) => (j === i ? { ...p, ...ch } : p)) });
+  const off = await real(swap(0, { a: 'off-roster' })), sameSide = await real(swap(0, { a: 'b2-2' })), reversed = await real(swap(0, { a: 'b2-1', b: 'b1-1' })), bOff = await real(swap(4, { b: 'b3-9' })), bSame = await real(swap(4, { b: 'b1-3' }));
+  const shuffled = await real({ ...FULL, pairs: [...FULL.pairs].reverse() });
+  const refused = (x, re) => x.r.outcome === 'no-mesh' && re.test(String(x.r.meshProblem)) && wrote(x.x).length === 0 && x.out.clearance.ok === false;
+  check('F [A] THE OBSERVATIONS ARE BOUND TO THE ROSTER: nine distinct pairs in which one end is a name the roster does not have, or a relay of the SAME side, or the pair is given the other way round, are each refused before anything is written, naming the pair. The order of the nine rows does not matter: the same nine reversed clears',
+    refused(off, /off-roster/) && refused(sameSide, /b2-2 and b2-1/) && refused(reversed, /b2-1 and b1-1/) && refused(bOff, /b3-9/) && refused(bSame, /b1-3/) && shuffled.out.clearance.ok === true && shuffled.r.meshBefore?.pairs?.length === 9,
+    J([off, sameSide, reversed, bOff, bSame].map((x) => [x.r.outcome, x.r.meshProblem ?? null, wrote(x.x).length]).concat([[shuffled.out.clearance.ok]])));
+}
 console.log(`\ntest-controller-r12: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
