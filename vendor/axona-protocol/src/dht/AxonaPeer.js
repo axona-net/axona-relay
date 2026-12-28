@@ -1008,6 +1008,7 @@ export class AxonaPeer extends DHT {
     }
 
     this._started = true;
+    this._halted = false;
 
     // Presence announce-on-start (opt-in; v0.7 "gen increments at transport
     // start"). Fire-and-forget: neighbours bound later hear on the next
@@ -1706,6 +1707,29 @@ export class AxonaPeer extends DHT {
     this._walksPending.clear();
   }
 
+  // Environment-Gated Disconnect (Orion eb617ade 3a, 3b): the one-shot
+  // maintain timer and the debounced persistence timer do not outlive a stop.
+  // What the persistence timer was going to flush is flushed by the caller.
+  // THE ONE SHUTDOWN of everything this peer schedules for itself: the
+  // maintenance interval and its one-shot, the debounced persistence write, and
+  // the bridge return (the lattice timer, the early return, the trial now
+  // running). Synchronous and idempotent. stop(), leave() and closeUrgent() all
+  // call it, and leave() calls it BEFORE its first await. Until 4.176.0 the
+  // interval and the bridge return were cleared in stop() alone, and leave()
+  // ends by clearing _started, so the stop() that follows returns at its first
+  // line: after a leave both kept running (Aster c6d6338c).
+  _haltLocalTimers() {
+    this._halted = true;
+    if (this._maintainOnce) { clearTimeout(this._maintainOnce); this._maintainOnce = null; }
+    this._maintainPending = false;
+    if (this._persistTimer) { clearTimeout(this._persistTimer); this._persistTimer = null; }
+    if (this._maintainTimer) { clearInterval(this._maintainTimer); this._maintainTimer = null; }
+    this._brStopped = true;                                    // 4.163.0: no return after stop
+    if (this._brTimer) { clearTimeout(this._brTimer); this._brTimer = null; }
+    if (this._brEarlyTimer) { clearTimeout(this._brEarlyTimer); this._brEarlyTimer = null; }   // 4.171.0
+    try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
+  }
+
   async stop() {
     if (!this._started) return;
     this._clearGracePending();
@@ -1730,14 +1754,7 @@ export class AxonaPeer extends DHT {
       this._onNegotiationFailedUnsub();
       this._onNegotiationFailedUnsub = null;
     }
-    if (this._maintainTimer) {
-      clearInterval(this._maintainTimer);
-      this._maintainTimer = null;
-    }
-    this._brStopped = true;                                    // 4.163.0: no return after stop
-    if (this._brTimer) { clearTimeout(this._brTimer); this._brTimer = null; }
-    if (this._brEarlyTimer) { clearTimeout(this._brEarlyTimer); this._brEarlyTimer = null; }   // 4.171.0
-    try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
+    this._haltLocalTimers();                                   // interval, one-shots, bridge return: the one shutdown
     // Retire the pub/sub machinery on the abrupt path too — a stopped peer
     // must not keep ticking, retrying pendings, or verifying roots (see the
     // matching teardown in leave() step 2c for the field incident).
@@ -1748,6 +1765,7 @@ export class AxonaPeer extends DHT {
       try { this._axonaManager._pendingKill?.clear?.(); } catch { /* */ }
       try { this._axonaManager._verifyInflight?.clear?.(); } catch { /* */ }
     }
+    try { await this._flushDirtyToPersist(); } catch { /* ending */ }   // what the cleared debounce timer would have written
     this._started = false;
   }
 
@@ -1886,12 +1904,17 @@ export class AxonaPeer extends DHT {
    * @param {{minPeers?:number, timeoutMs?:number, stableMs?:number, pollMs?:number}} [opts]
    * @returns {Promise<{ready:boolean, peers:number, ms:number, reason:'minPeers'|'stable'|'timeout'}>}
    */
-  async ready({ minPeers = 4, timeoutMs = 10_000, stableMs = 1500, pollMs = 150 } = {}) {
+  async ready({ minPeers = 4, timeoutMs = 10_000, stableMs = 1500, pollMs = 150, signal } = {}) {
     const t0 = Date.now();
     const size = () => this._node?.synaptome?.size ?? 0;
     let last = -1, stableSince = t0;
     for (;;) {
       const n = size();
+      // 4.176.0 (Orion 3dbd1d7a, Aster 8190912f): a wait that is cancelled, or
+      // whose peer has been closed under it, ENDS. Before, it kept polling a
+      // closed peer on a REF'd timer for the whole timeoutMs.
+      if (signal?.aborted) return { ready: false, peers: n, ms: Date.now() - t0, reason: 'aborted' };
+      if (this._halted) return { ready: false, peers: n, ms: Date.now() - t0, reason: 'stopped' };
       if (n >= minPeers) return { ready: true, peers: n, ms: Date.now() - t0, reason: 'minPeers' };
       if (n !== last) { last = n; stableSince = Date.now(); }
       else if (n > 0 && Date.now() - stableSince >= stableMs) {
@@ -1900,7 +1923,14 @@ export class AxonaPeer extends DHT {
       if (Date.now() - t0 >= timeoutMs) {
         return { ready: n > 0, peers: n, ms: Date.now() - t0, reason: 'timeout' };
       }
-      await new Promise(r => setTimeout(r, pollMs));
+      // One poll's sleep. An abort ends it NOW and clears its timer, so nothing
+      // of this wait is scheduled once it has been cancelled.
+      await new Promise((wake) => {
+        let timer = null;
+        const done = () => { if (timer !== null) { clearTimeout(timer); timer = null; } signal?.removeEventListener?.('abort', done); wake(); };
+        timer = setTimeout(done, pollMs);
+        signal?.addEventListener?.('abort', done, { once: true });
+      });
     }
   }
 
@@ -1947,6 +1977,7 @@ export class AxonaPeer extends DHT {
       // R11-1 (Aster d787d245): eligibility is re-read at the dial itself,
       // not only when the target list was built; a later batch can start
       // after a loss has marked its target.
+      if (this._halted) return false;                         // 4.176.0: a peer closed while the lookup or an earlier batch ran opens nothing
       if (!this._isEligibleCandidate(id)) { stats.ineligible++; return false; }
       let k;
       if (guard) {
@@ -2010,7 +2041,7 @@ export class AxonaPeer extends DHT {
   async _maintainSynaptome() {
     const cfg = this._maintainCfg;
     const node = this._node;
-    if (!cfg || this._maintainInflight || !node?.alive) return 0;
+    if (!cfg || this._maintainInflight || !node?.alive || this._halted) return 0;
     if (typeof node.transport?.openConnection !== 'function') return 0;
     this._maintainInflight = true;
     try {
@@ -3211,7 +3242,9 @@ export class AxonaPeer extends DHT {
   _scheduleMaintain() {
     if (!this._maintainCfg || this._maintainPending) return;
     this._maintainPending = true;
-    const t = setTimeout(() => {
+    if (this._halted) { this._maintainPending = false; return; }
+    const t = this._maintainOnce = setTimeout(() => {
+      this._maintainOnce = null;
       this._maintainPending = false;
       this._maintainSynaptome().catch(() => { /* best-effort */ });
     }, 250);
@@ -3230,13 +3263,32 @@ export class AxonaPeer extends DHT {
    * for in-flight publishes to settle before closing.  Closes the
    * transport last.  Stops event listeners.
    *
-   * Persistence-side snapshot of final state lands in P4 (#32).
+   * `hardDeadlineMs` is ONE deadline for the WIRE work: the drain, the cache
+   * handoff, the step-down and the announcement together. When it has passed
+   * nothing more is sent and the peer is fenced (not started). It is NOT a
+   * bound on the local teardown that follows (persistence flush, transport
+   * stop). leave() resolves when the transport has stopped.
    *
-   * @param {{drain?: boolean, notify?: boolean, timeoutMs?: number}} [opts]
-   * @returns {Promise<void>}
+   * The report: `handoff` ('none' | 'completed' | 'partial-timeout' | 'failed' |
+   * 'not-started'), `rolesAtStart`, `notifySent`, `hardDeadlineMs` (null when
+   * none was given), `wireMs` (when the wire work ended), `closed` (the
+   * transport's stop resolved), `elapsedMs` (when it did), and where they
+   * apply `handoffError`, `closeError`, and `steppedDown` { stepped, rehomeSent }:
+   * topics stepped down from, and REHOME messages SENT. A REHOME sent is an
+   * attempt. Nothing here counts a reader that reattached.
+   *
+   * @param {{drain?: boolean, notify?: boolean, timeoutMs?: number, hardDeadlineMs?: number}} [opts]
+   * @returns {Promise<object>}
    */
-  async leave({ drain = true, notify = true, timeoutMs = 5000 } = {}) {
-    if (!this._started) return;
+  async leave({ drain = true, notify = true, timeoutMs = 5000, hardDeadlineMs } = {}) {
+    if (!this._started) return { handoff: 'not-started', rolesAtStart: 0, notifySent: false };
+    // Environment-Gated Disconnect v0.2 (axona-docs fd0f9f0): an optional ONE
+    // end-to-end deadline. Every step below draws on what is left of it, and
+    // overrides the handoff's own 2 s floor. Absent, leave() runs as before.
+    const startedAt = Date.now();
+    const hardEnd = Number.isFinite(hardDeadlineMs) && hardDeadlineMs >= 0 ? startedAt + hardDeadlineMs : null;
+    const left = () => (hardEnd === null ? Infinity : Math.max(0, hardEnd - Date.now()));
+    const report = { handoff: 'none', rolesAtStart: this._axonaManager?.axonRoles?.size ?? 0, notifySent: false, hardDeadlineMs: hardEnd === null ? null : hardDeadlineMs };
     const selfId = this._nodeIdHex();
     // NOTE: deliberately REF'd (no unref). These sleeps are actively-awaited
     // steps of leave() itself — if they were unref'd and leave() is the
@@ -3252,6 +3304,11 @@ export class AxonaPeer extends DHT {
     // harmlessly on an empty map.
     this._clearGracePending();
     this._settleWalksPending();
+    // (0) A leaving node starts nothing new. Maintenance stops refilling a
+    // table it is about to abandon and no bridge return dials out, before the
+    // first await below. The drain, the handoff and the announcement use the
+    // channels already open; none of them needs either.
+    this._haltLocalTimers();
 
     // (1) drain FIRST, while the transport is still fully alive: wait for
     // in-flight publishes/kills to CONFIRM (the pendingPub implicit-ack
@@ -3262,8 +3319,8 @@ export class AxonaPeer extends DHT {
     // and an unconfirmed one gets the full window it asked for. Field report
     // (alert-bot, 2026-07-10): publish→leave with unconfirmed pendings
     // previously required long app-side sleeps to behave.
-    if (drain && timeoutMs > 0 && am) {
-      const deadline = Date.now() + timeoutMs;
+    if (drain && timeoutMs > 0 && am && left() > 0) {
+      const deadline = Date.now() + Math.min(timeoutMs, left());
       // Drain on EVIDENCE: while confirmations are still arriving (the pending
       // set is SHRINKING) keep waiting, up to the full window. But a non-root,
       // non-subscribed publisher never locally observes its own msgIds, so its
@@ -3329,12 +3386,31 @@ export class AxonaPeer extends DHT {
       // off singleton roots FIRST, so even a cut-off departure saves the
       // most vulnerable topics.
       const roleCount = this._axonaManager?.axonRoles?.size ?? 0;
-      const handoffMs = Math.max(timeoutMs, Math.min(60_000, 2_000 + 100 * roleCount));
-      await Promise.race([
-        this._axonaManager?.pubsubLeaveHandoff?.(),
-        sleep(handoffMs),
-      ]);
+      const handoffMs = Math.min(Math.max(timeoutMs, Math.min(60_000, 2_000 + 100 * roleCount)), left());
+      if (roleCount > 0 && handoffMs > 0) {
+        // Environment-Gated Disconnect (Aster fe176420): the losing timer is
+        // cancelled, a handoff that THROWS is reported 'failed' and never
+        // 'completed', and a handoff cut off by the bound is told to end.
+        let ht = null;
+        const bound = new Promise((fin) => { ht = setTimeout(() => fin('partial-timeout'), handoffMs); });
+        const hm = this._axonaManager;
+        try {
+          report.handoff = await Promise.race([
+            Promise.resolve().then(() => hm?.pubsubLeaveHandoff?.()).then(() => 'completed', (e) => { report.handoffError = String(e?.message || e); return 'failed'; }),
+            bound,
+          ]);
+        } finally { clearTimeout(ht); }
+        // Under a hard deadline the cut-off handoff is told to end now. Without
+        // one it runs on, as before, until the manager stops at (2c).
+        if (report.handoff === 'partial-timeout' && hm && hardEnd !== null) hm._leaveHandoffAbort = true;
+      } else if (roleCount > 0) report.handoff = 'partial-timeout';
     } catch { /* best-effort */ }
+
+    // (2a) a departing child tells its parent and its readers (Environment-
+    // Gated Disconnect v0.2, "Kernel tightening"). After the handoff: bodies
+    // first. Before the announcement below: it closes the channels these ride.
+    // Synchronous sends, so it costs the deadline nothing.
+    try { const sd = this._axonaManager?._leaveStepDown?.(); if (sd) report.steppedDown = sd; } catch { /* best-effort */ }
 
     // (2b) notify peers — AFTER the handoff (see (2) above): receivers
     // hard-close our channel on this signal, so anything still needing the
@@ -3346,19 +3422,23 @@ export class AxonaPeer extends DHT {
     // constructor opt), so without this fallback leave() would silently
     // skip the announcement and receivers would only notice reactively.
     const announceVia = this._transport ?? this._node?.transport;
-    if (notify && announceVia && typeof announceVia.notify === 'function') {
+    if (notify && announceVia && typeof announceVia.notify === 'function' && left() > 0) {
+      report.notifySent = true;
       // peers() returns hex (display); convert to BigInt for the
       // transport contract.  The wire `from` field stays hex.  Use the
       // transport's notify directly (not peer.notify) so we don't tunnel
       // through 'axona:direct'; this is a transport-level signal.
       const peers = this.peers();
-      await Promise.race([
-        Promise.allSettled(peers.map((peerHex) =>
-          Promise.resolve()
-            .then(() => announceVia.notify(fromHex(peerHex), 'peer-leaving', { from: selfId }))
-            .catch(() => { /* best-effort */ }))),
-        sleep(Math.min(timeoutMs, 2000)),
-      ]);
+      let nt = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(peers.map((peerHex) =>
+            Promise.resolve()
+              .then(() => announceVia.notify(fromHex(peerHex), 'peer-leaving', { from: selfId }))
+              .catch(() => { /* best-effort */ }))),
+          new Promise((fin) => { nt = setTimeout(fin, Math.min(timeoutMs, 2000, left())); }),
+        ]);
+      } finally { clearTimeout(nt); }                                   // the losing timer does not outlive the race
     }
 
     // (2c) retire the pub/sub machinery — tick, retries, verifies, beacons.
@@ -3377,18 +3457,29 @@ export class AxonaPeer extends DHT {
       try { am._verifyInflight?.clear?.(); } catch { /* */ }
     }
 
-    // (3) force-flush persistence (P4)
-    try { await this._flushAllToPersist(); } catch { /* swallow */ }
+    // (2d) FENCE. The wire work is over: nothing more is sent. From this line
+    // the peer is not started, whatever the teardown below costs. A hard
+    // deadline bounds the steps ABOVE (drain, handoff, step-down, announcement).
+    // It does not bound the two awaits BELOW (the persistence flush and the
+    // transport's own stop), which are local and are waited for: leave()
+    // resolves only when the transport has stopped, and says so in `closed`.
+    // `wireMs` is when the wire work ended; `elapsedMs` is when the close did.
+    // Before 4.176.0 `_started` stayed true through both awaits, so a slow
+    // transport stop left a peer that still read as running after its deadline
+    // (Aster c6d6338c).
+    this._haltLocalTimers();
+    this._started = false;
+    report.wireMs = Date.now() - startedAt;
 
-    // (4) stop event listeners (mirrors stop() from Phase 1)
+    // (3) stop event listeners (mirrors stop() from Phase 1). Synchronous, so
+    // before the awaits: a transport event during the teardown reaches nothing.
     if (this._engineListenerUnsub) {
       try { this._engineListenerUnsub(); } catch { /* swallow */ }
       this._engineListenerUnsub = null;
     }
-    // leave() sets _started=false below, which makes a follow-up stop()
-    // early-return — so the transport listeners must come off HERE too, or
-    // they survive every graceful teardown (leak found by the GH #48
-    // regression set, case G).
+    // _started is false, which makes a follow-up stop() early-return — so the
+    // transport listeners must come off HERE too, or they survive every
+    // graceful teardown (leak found by the GH #48 regression set, case G).
     if (this._onPeerBoundUnsub) {
       try { this._onPeerBoundUnsub(); } catch { /* swallow */ }
       this._onPeerBoundUnsub = null;
@@ -3406,13 +3497,61 @@ export class AxonaPeer extends DHT {
       this._onNegotiationFailedUnsub = null;
     }
 
-    // (5) close transport
-    if (this._transport && typeof this._transport.stop === 'function') {
-      try { await this._transport.stop(); }
-      catch { /* swallow — we're shutting down */ }
+    // (4) force-flush persistence (P4)
+    try { await this._flushAllToPersist(); } catch { /* swallow */ }
+
+    // (5) close transport. The same resolution the announcement and
+    // closeUrgent() use: a host that wires its transport onto node.transport
+    // (not the constructor option) is stopped too. Before 4.176.0 only the
+    // constructor's transport was, and a caller had to reach for the other.
+    report.closed = true;
+    {
+      const leaving = this._transport ?? this._node?.transport;
+      if (leaving && typeof leaving.stop === 'function') {
+        try { await leaving.stop(); }
+        catch (e) { report.closed = false; report.closeError = String(e?.message || e); }   // we're shutting down: reported, never thrown
+      }
     }
 
-    this._started = false;
+    this._haltLocalTimers();                                   // anything a teardown step re-armed
+    report.elapsedMs = Date.now() - startedAt;
+    return report;
+  }
+
+  /**
+   * Environment-Gated Disconnect v0.2: close LOCALLY, at once. Sends nothing:
+   * no drain, no handoff, no peer-leaving notify. For a page freeze, an
+   * offline event, a wake from OS sleep, or an abort during connect, when the
+   * sockets are already dead or about to be. Every pending pull settles as
+   * { kind: 'aborted' } so no caller waits on a closed generation, the
+   * pub/sub machinery and its retry state stop, the peer stops, and the
+   * transport stops. Never throws: a transport whose stop() throws is REPORTED,
+   * as `closed: false` with `closeError`, exactly as leave() reports it. A
+   * caller that must not run two transports at once reads `closed`. Calling
+   * closeUrgent() again asks the transport to stop again.
+   * @returns {Promise<{handoff:'skipped-urgent', rolesAtStart:number, pullsAborted:number, closed:boolean, closeError?:string, elapsedMs:number}>}
+   */
+  async closeUrgent() {
+    const startedAt = Date.now();
+    const am = this._axonaManager;
+    const rolesAtStart = am?.axonRoles?.size ?? 0;
+    let pullsAborted = 0;
+    if (am?._pending) {
+      for (const p of am._pending.values()) {
+        try { clearTimeout(p.timer); } catch { /* */ }
+        try { p.resolve({ kind: 'aborted' }); pullsAborted++; } catch { /* */ }
+      }
+      am._pending.clear();
+    }
+    // stop() returns early on a peer that never finished start(). The manager
+    // and the local timers are retired here regardless (Orion eb617ade 3d).
+    try { am?.stop?.(); } catch { /* ending */ }
+    this._haltLocalTimers();
+    try { await this.stop(); } catch { /* ending */ }
+    const t = this._transport ?? this._node?.transport;
+    let closed = true, closeError = null;
+    try { await t?.stop?.(); } catch (e) { closed = false; closeError = String(e?.message || e); }
+    return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, closed, ...(closed ? {} : { closeError }), elapsedMs: Date.now() - startedAt };
   }
 
   /**
@@ -5657,6 +5796,7 @@ export class AxonaPeer extends DHT {
             cacheSize:        r.replayCacheSize ?? r.cacheSize ?? 0,
             lastReplicaAt:    r.lastReplicaAt ?? null,
             lastReplicaAgeMs: r.lastReplicaAgeMs ?? null,
+            backupOf:         typeof r.backupOf === 'string' ? r.backupOf : null,   // 4.176.0: the sender a backup reports; null otherwise. Operator-only surface.
           });
         }
         axonRolesComplete = true;
@@ -6299,6 +6439,39 @@ export class AxonaPeer extends DHT {
     throw new SubscribeError(ErrorCodes.SUBSCRIBE_INVALID_TOPIC,
       `peer.sub: invalid since value: ${String(since)}`,
       { context: { since } });
+  }
+
+  /**
+   * This node's id, 66-char hex. PUBLIC (4.176.0). It names this peer for as
+   * long as this peer lives and no longer: a new peer has a new id. Never
+   * persist it, and never chain one to the next. null if the node has no id.
+   */
+  get nodeId() { try { return this._nodeIdHex(); } catch { return null; } }
+
+  /**
+   * Is this peer SERVED on `topic`, now? PUBLIC (4.176.0); the managed session
+   * in std asks it before an application flushes an outbox. True when:
+   *   - this node is the topic's ROOT, and not a role staged for a merge; or
+   *   - Topic Lifetime armed: the attachment names a parent and a generation
+   *     and a reply to this node's own request COMMITTED it. sub() writes the
+   *     attachment record before it sends the SUB, so the record alone proves
+   *     nothing (Orion eb617ade); or
+   *   - Topic Lifetime off: an upstream is pinned.
+   * A backup, read-holder or staging role with no attachment is not evidence.
+   * It proves a subscription seat. It does NOT prove the application has
+   * processed replay through its checkpoint.
+   */
+  async isSeated(topic) {
+    let am;
+    try { am = this._requireAxonaManager('isSeated'); } catch { am = this._axonaManager; }
+    if (!am) return false;
+    let tb;
+    try { tb = (await this._resolveReadTopic(topic, 'isSeated')).topicIdBig; } catch { return false; }
+    if (!am.mySubscriptions?.has(tb)) return false;
+    const role = am.axonRoles?.get(tb);
+    if (role?.isRoot && !role.staging) return true;
+    if (am._topicLifetime) { const at = am._attach?.get(tb); return !!(at && at.from && at.gen && at.committed > 0); }
+    return !!(am._upstream?.get(tb)?.length);
   }
 
   _nodeIdHex() {

@@ -16,7 +16,7 @@ import {
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
   ROOT_VERIFY_FIRST_MS, ROOT_VERIFY_MS, ROOT_VERIFY_BATCH, METRICS_LEASE_MS,
-  METRICS_PUB_MS, METRICS_COALESCE_MS,
+  METRICS_PUB_MS, METRICS_COALESCE_MS, UNVERSIONED_ATTACH,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { utf8Bytes, wireEntryBytes, packWireParts, WIRE_PACK_BODY } from '../transport/wire.js';
@@ -1443,7 +1443,15 @@ export const wireHandlersMethods = {
         if (this._killProofs && m.kill && !(await this._verifyKillProof(role, topicBig, m))) { const { kill, ...rest } = m; mm = rest; }
         else if (!this._killProofs && m.kill) { const { kill, ...rest } = m; mm = rest; }
         if (mm.claims) { const { claims, ...rest } = mm; mm = this._killProofs ? { ...rest, claims: await this._verifyKillClaims(role, topicBig, mm) } : rest; }
-        this._applyKill(role, topicBig, mm, null, (deliverAccepted && decision) ? decision.g : null);
+        // THE READER'S SHARE IS RECORDED AT THE ACCEPTED DELIVER, VERSIONED OR NOT (revision 6; Aster c1f576e9). An accepted
+        // DELIVER that names no generation still comes through THIS attachment, and the deletion it carries is the
+        // attachment's to hold until the attachment ends. Without a share of its own the record was untagged; the
+        // next grant listing the same deletion made the backup its ONLY owner, and the end of the appointment took the
+        // record while the reader was still attached: a late body then entered.
+        this._applyKill(role, topicBig, mm, null, (deliverAccepted && decision && decision.g) ? { root: decision.g.root, epoch: decision.g.epoch, duty: 'attach' }
+          // no generation named: the kernel makes no acceptance decision for such a DELIVER and applies it as it always did, so
+          // the share is recorded wherever it is applied, at any node that is not the root (a root is attached to nothing)
+          : ((this._topicLifetime && !gated && role && !role.isRoot) ? { duty: 'attach', unversioned: true } : null));
         continue;
       }
       // 4.131.0 (Aster 61bad8a8 R2): DELIVER bodies are not verified on this
@@ -1630,7 +1638,11 @@ export const wireHandlersMethods = {
     // several live obligations, and each one that delivered it owns it; the
     // record goes only when its last owner ends. Armed only; untagged means
     // the carrier named no generation (a root's own, a legacy grant).
-    const ownerKey = genTag ? `${genTag.root}:${genTag.epoch | 0}` : null;
+    // AN OWNER IS A DUTY OF A GENERATION, not a generation (revision 4; Aster e10f68a7): the backup appointment by
+    // A/1 and the reader's attachment to the same A/1 are two owners. The end of one leaves the other's share.
+    // An attachment whose DELIVERs name no generation has ONE key of its own. It names no generation because there is none
+    // to name; it is never rewritten to a current one. It ends with that attachment (topicLifetime.js, UNVERSIONED_ATTACH).
+    const ownerKey = genTag ? (genTag.unversioned ? UNVERSIONED_ATTACH : `${genTag.duty === 'attach' ? 'attach' : 'backup'}|${genTag.root}:${genTag.epoch | 0}`) : null;
     const own = (tomb) => { if (ownerKey && tomb) { (tomb.owners ??= new Set()).add(ownerKey); } };
     if (role && !this._cutHolds(role, cut)) {
       this._log('info', 'cut-refused', { topic: idHex(topicBig).slice(0, 12), at: 'applyKill', msgId: String(target).slice(0, 12), gated: !!role.merge?.gate, gen: role.gen | 0, gen0: cut ? cut.gen0 : null });
@@ -1805,7 +1817,7 @@ export const wireHandlersMethods = {
       // DELETION OWNERSHIP (Topic Lifetime 4.6; Aster b0748c4c X1): a tombstone
       // belongs to the generation that delivered it, so an obligation's end
       // drops only its own. Armed only; a root's own and a legacy carrier's are untagged.
-      if (genTag) { tomb.gen = { root: genTag.root, epoch: genTag.epoch | 0 }; own(tomb); }
+      if (genTag) { if (!genTag.unversioned) tomb.gen = { root: genTag.root, epoch: genTag.epoch | 0 }; own(tomb); }
       role.tombstones.set(target, tomb);
       const i = role.cache.findIndex(c => c.msgId === target);
       if (i >= 0) { role.cacheBytes -= role.cache[i].bytes; role.cache.splice(i, 1); }

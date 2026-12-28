@@ -458,7 +458,8 @@ export class RootClaim {
     role.lastReplicaAt = m._now();
     // Topic Lifetime 4.1: the appointment names its generation when the grant
     // carried one; a legacy grant leaves the last known generation in place.
-    if (gen && typeof gen.root === 'string') role.standbyGen = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 };
+    if (gen && typeof gen.root === 'string') { const nx = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 }; if (!role.standbyGen || role.standbyGen.root !== nx.root || role.standbyGen.epoch !== nx.epoch) { m._spendHandOver(role); this._carryBackupRecords(role, nx); } role.standbyGen = nx; }
+    if (rePrincipaled) m._spendHandOver(role);   // a legacy grant from another principal is another appointment too (Aster 1f121db7)   // a NEW appointment spends any hand-over mark (Orion 7fc8d456)
     if (Number.isFinite(issuedAt)) role.standbyIssuedAt = issuedAt;   // the grant's own stamp: a later grant must not be older (TL-B10)
     m._backupTopics.add(topicBig);
     if (entering || rePrincipaled) {
@@ -470,9 +471,30 @@ export class RootClaim {
     }
   }
 
+  // THE APPOINTMENT IS ONE DUTY, AND A NEWER GRANT RENEWS IT (revision 5; Aster 41100146). A deletion record the
+  // appointment owned under the generation it had is still the appointment's when a grant gives it another: the same
+  // root at a later epoch, or another root taking this backup over. The record's `backup|` owner moves to the new
+  // generation. A grant that does not list a record does not end it. It stays owed until the heir that took this
+  // backup's answer lists it, or the appointing generation itself ends, or the record expires. Without this a record
+  // of the earlier generation was no part of the appointment's count: a notice covering only the newer records ended
+  // the appointment, and the role went with the unlisted record in it. Attachment owners (`attach|`) are not touched.
+  _carryBackupRecords(role, nx) {
+    if (!role?.tombstones?.size) return 0;
+    const key = `backup|${nx.root}:${nx.epoch | 0}`; let n = 0;
+    for (const tb of role.tombstones.values()) {
+      if (!tb?.owners?.size) continue;
+      let had = false;
+      for (const o of [...tb.owners]) if (o !== key && o.startsWith('backup|')) { tb.owners.delete(o); had = true; }
+      if (had) { tb.owners.add(key); n++; }
+    }
+    if (n) this.m._log('info', 'obligation-carried', { topic: idHex(role.topicId).slice(0, 12), records: n, to: nx.root.slice(0, 10), epoch: nx.epoch });
+    return n;
+  }
+
   retireBackup(topicBig, role, why) {
     const m = this.m;
     if (role.backupOf === null && !m._backupTopics.has(topicBig)) return;
+    m._spendHandOver(role);   // every retirement ends whatever hand-over was marked or on its way
     role.backupOf = null;
     m._backupTopics.delete(topicBig);
     m._log('info', 'role-nature', {

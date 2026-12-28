@@ -129,14 +129,14 @@ export const syncEngineMethods = {
   // produces ({consumed, …}, or undefined from a non-reporting adapter) and
   // never rejects (_route contains that). The empty-root probe awaits it so a
   // try that reached nobody is not counted as a try.
-  _syncPullAwait(targetBig, topicBig, policyName, { sinceHw = 0, lw = null, role = null, probe = null } = {}) {
+  _syncPullAwait(targetBig, topicBig, policyName, { sinceHw = 0, lw = null, role = null, probe = null, gen = null } = {}) {
     if (policyName === 'SPLIT_UNION') {
       const peerHex = lc(idHex(targetBig));
       const prev = role.sync.pulledLw.get(peerHex);
       if (!(prev === undefined || lw < prev)) return false;
       role.sync.pulledLw.set(peerHex, lw);
     }
-    return this._emitPullUp(targetBig, { topicId: idHex(topicBig), sinceHw, parentId: idHex(this.nodeId), ...(typeof probe === 'string' ? { probe } : {}) });   // probe: 3a, a role-less target NACKs
+    return this._emitPullUp(targetBig, { topicId: idHex(topicBig), sinceHw, parentId: idHex(this.nodeId), ...(typeof probe === 'string' ? { probe } : {}), ...(gen ? { gen } : {}) });   // probe: 3a, a role-less target NACKs; gen: the asking root's generation (obligation hand-over)
   },
   // THE ONE PULLUP EMISSION SITE and THE ONE REPLAYUP EMISSION SITE
   // (smoke_emission_sites pins each verb to one `_route` in this engine). The
@@ -159,6 +159,9 @@ export const syncEngineMethods = {
     // whole state is deletions, and a puller then resurrected the killed body.
     if (!role.cache.length && !this._activeDels(role).length) return;
     const sinceHw = Number.isFinite(payload.sinceHw) ? payload.sinceHw : 0;
+    // The hand-over ticket is taken BEFORE the answer's snapshot (revision 3; Aster bcd7513f case 2): the completion of
+    // THIS answer may record a hand-over only if nothing spent or replaced the appointment while it was on its way.
+    const ticket = this._handOverTicket(role);
     const { msgs, dels } = this._syncDelta(role, sinceHw);
     if ((msgs.length || dels.length) && isHexId(lc(payload.parentId))) {
       // 4.164.0: the answer is cut into frames under the wire ceiling, sent in
@@ -171,7 +174,7 @@ export const syncEngineMethods = {
       const sendFrom = (i) => {
         if (i >= parts.length) return;
         Promise.resolve(this._emitReplayUp(to, { ...head, msgs: parts[i].msgs, dels: parts[i].dels, ...(parts.length > 1 ? { part: i + 1, of: parts.length } : {}) }))
-          .then((r) => { if (i + 1 < parts.length && r && r.consumed) sendFrom(i + 1); else if (i + 1 < parts.length) this._log('info', 'replayup-parts-stopped', { topic: head.topicId.slice(0, 12), sent: i + 1, of: parts.length }); }, () => {});
+          .then((r) => { if (i + 1 >= parts.length && r && r.consumed) this._noteHandedOver(role, payload, ticket); if (i + 1 < parts.length && r && r.consumed) sendFrom(i + 1); else if (i + 1 < parts.length) this._log('info', 'replayup-parts-stopped', { topic: head.topicId.slice(0, 12), sent: i + 1, of: parts.length }); }, () => {});
       };
       sendFrom(0);
     }
@@ -506,7 +509,8 @@ export const syncEngineMethods = {
       if (!role) { role = makeRole(topicBig, false, this._now()); this.axonRoles.set(topicBig, role); }
       this._rootClaim.becomeBackup(topicBig, role, from, gen, this._topicLifetime && Number.isFinite(payload.issuedAt) ? payload.issuedAt : null);   // nature transition (I-10)
       const cut = this._cutCapture(role);
-      if (await this._applyDels(role, topicBig, payload.dels, cut, this._topicLifetime ? (gen || role.standbyGen || null) : null)) {
+      const ownerGen = this._topicLifetime ? (gen || role.standbyGen || null) : null;
+      if (await this._applyDels(role, topicBig, payload.dels, cut, ownerGen ? { root: ownerGen.root, epoch: ownerGen.epoch, duty: 'backup' } : null)) {
         const tally = await this._ingestStampedBatch(role, payload.msgs, cut);
         // 4.174.0 (Orion 2febed42 C, Aster eefe84db): the bodies THIS push carried that
         // ingest VERIFIED and found superseded on a latest-only role, keyed to this

@@ -94,6 +94,12 @@ export const APPOINTMENT_SKEW_MS  = 15_000;              // S
 // L + S + D (255 s) on the monotonic clock (4.2); the map is bounded and
 // pressure evicts only an EXPIRED record. Termination writes NO record (4.5).
 export const LEFT_RECORD_MAX = 4096;
+// The most deletion records one TOPIC_TERMINATED lists as held by the ending generation (obligation hand-over). A backup
+// ends only records listed; one beyond this bound stays at the backup and is handed to the next root that asks.
+export const TERMINATE_COVERS_MAX = 256;
+// The owner key of a deletion delivered through an attachment whose DELIVERs name no generation (revision 6). One per
+// topic, since a node has one attachment per topic. It is not a generation and is never rewritten to one.
+export const UNVERSIONED_ATTACH = 'attach|unversioned';
 // TOPIC_TERMINATED is sent once per tick for up to this many ticks, or until
 // every seat has left, whichever is first; the role goes on the tick after its
 // last send (4.5).

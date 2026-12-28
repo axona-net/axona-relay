@@ -720,6 +720,7 @@ export const repairPlaneMethods = {
   // and needs no new wire verb. Quenches: probe only while empty, at most
   // EMPTY_ROOT_PROBE_MAX times.
   _scheduleEmptyRootProbe(topicBig) {
+    if (this._stopped) return;                                 // a stopped manager arms nothing (Environment-Gated Disconnect r2)
     const h = setTimeout(() => {
       this._burstTimers.delete(h);
       this._emptyRootProbe(topicBig).catch(() => {});
@@ -729,6 +730,7 @@ export const repairPlaneMethods = {
   },
 
   async _emptyRootProbe(topicBig) {
+    if (this._stopped) return;                                 // found by the fence: this probe ran a lookup 1.8 s after closeUrgent()
     const pre = this.axonRoles.get(topicBig);
     if (!pre || !pre.isRoot || pre.cache.length) return;      // filled meanwhile / demoted / gone
     if (this._probeBudgetSpent(pre, topicBig)) return;        // HP-2 (Orion 3046d876): 3a's budget before any lookup
@@ -754,6 +756,11 @@ export const repairPlaneMethods = {
     //    node the network routed through before us = the likely prior holder
     const cand = new Set(), pathSet = new Set();
     for (const h of (pre?.sync?.probeEvidence ?? [])) { try { const b = idBig(h); if (b !== this.nodeId) cand.add(b); } catch { /* */ } }   // 3a: evidence first
+    // OBLIGATION LOOP (David 2026-12-26). A STANDBY seat says of itself that it holds this topic for a root that has
+    // gone: its SUB is the only reason this empty root exists. It is the first node to ask, whether or not this node's
+    // table would have named it. Without this a root with no neighbour asked nobody, ended empty, and was born again
+    // at the standby's next SUB, for as long as the standby's deletion record lived.
+    if (this._topicLifetime && pre?.subscribers) for (const [h, s] of pre.subscribers) { if (!s || s.kind !== 'standby') continue; try { const b = idBig(h); if (b !== this.nodeId) cand.add(b); } catch { /* */ } }
     if (typeof this.dht.findKClosest === 'function') {
       try {
         for (const id of (await this.dht.findKClosest(topicBig, EMPTY_ROOT_PROBE_FANOUT + 1)) || []) {
@@ -762,6 +769,7 @@ export const repairPlaneMethods = {
         }
       } catch { /* thin table — the lookup path below still applies */ }
     }
+    if (this._stopped) return;                                 // stopped while the table read above awaited
     if (typeof this.dht.lookup === 'function') {
       try {
         const r = await this.dht.lookup(topicBig);
@@ -771,6 +779,7 @@ export const repairPlaneMethods = {
         }
       } catch { /* best-effort */ }
     }
+    if (this._stopped) return;                                 // stopped during the lookup: no probe is sent
     // Re-check after the awaits: a REPLAYUP/HANDOFF may have landed meanwhile.
     const role = this.axonRoles.get(topicBig);
     if (!role || !role.isRoot || role.cache.length) return;
@@ -797,7 +806,7 @@ export const repairPlaneMethods = {
     const out = this._holderProbe ? this._openProbeTry(role, targets) : null;
     const sends = [];
     for (const b of targets) {
-      try { sends.push({ b, p: Promise.resolve(this._syncPullAwait(b, topicBig, 'EMPTY_ROOT_PROBE', { sinceHw: 0, probe: out?.nonce ?? null })) }); }
+      try { sends.push({ b, p: Promise.resolve(this._syncPullAwait(b, topicBig, 'EMPTY_ROOT_PROBE', { sinceHw: 0, probe: out?.nonce ?? null, gen: this._topicLifetime ? this._genOf(role) : null })) }); }
       catch { /* best-effort */ }
     }
     const n = sends.length;
@@ -1469,6 +1478,11 @@ export const repairPlaneMethods = {
   async pubsubLeaveHandoff() {
     if (typeof this.dht.findKClosest !== 'function') return;
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    // Environment-Gated Disconnect (Aster fe176420): a handoff cut off by
+    // leave()'s hard deadline, or whose manager stopped, ENDS. It starts no
+    // further lookup, send or wait. Checked at every loop head below.
+    this._leaveHandoffAbort = false;
+    const cut = () => this._leaveHandoffAbort === true;
     this._handoffAcked = new Set();
     this._handoffXfer = new Map();          // 4.164.0: cut handoffs out, by topic (syncEngine._syncPush)
 
@@ -1527,7 +1541,7 @@ export const repairPlaneMethods = {
     this._handoffInFlight = jobs;
     let i = 0;
     const resolver = async () => {
-      while (i < jobs.length) {
+      while (i < jobs.length && !cut()) {
         const job = jobs[i++];
         try {
           // Over-fetch so the in-region preference has candidates (#362).
@@ -1567,7 +1581,7 @@ export const repairPlaneMethods = {
     // still-fresh beacon, undoing the handoff.
     const sendable = jobs.filter(j => j.heir !== null);
     const unacked = () => sendable.filter(j => !this._handoffAcked.has(j.key));
-    for (let round = 0; round < HANDOFF_TRIES && unacked().length; round++) {
+    for (let round = 0; round < HANDOFF_TRIES && unacked().length && !cut(); round++) {
       // Heir re-resolve on retry rounds (Phase 8, #340 — FLAGGED behavior
       // change): a round-0 heir that never acks is often GONE, not slow — the
       // total-cohort-teardown case (fleet restart: everyone leaves at once and
@@ -1578,6 +1592,7 @@ export const repairPlaneMethods = {
       // remember the previous pick as the runner-up for Phase C.
       if (round > 0) {
         for (const j of unacked()) {
+          if (cut()) break;
           try {
             const arr = await this.dht.findKClosest(j.t, 8);
             // Reachability first: a reachable heir can adopt the claim now. Region
@@ -1667,7 +1682,7 @@ export const repairPlaneMethods = {
       // window was sized for one frame per topic, so a part acked also moves
       // the round's end one base window on, never past the per-round cap.
       let lastAckCount = this._handoffAcked.size, lastPart = this._handoffPartProgress ?? 0, lastProgressAt = Date.now();
-      while (Date.now() < deadline && unacked().length) {
+      while (Date.now() < deadline && unacked().length && !cut()) {
         await sleep(25);
         const partNow = this._handoffPartProgress ?? 0;
         if (partNow > lastPart) deadline = Math.min(hardDeadline, Math.max(deadline, Date.now() + HANDOFF_ACK_MS));
@@ -1676,6 +1691,8 @@ export const repairPlaneMethods = {
         } else if (Date.now() - lastProgressAt >= HANDOFF_ACK_MS) break;
       }
     }
+
+    if (cut()) return;
 
     // Phase C — durability fallback (v4.24.1, #333). A departing node must
     // NEVER send REPLICATE: 4.24.0 sprayed every unacked topic's cache to the
@@ -1726,6 +1743,7 @@ export const repairPlaneMethods = {
 
   // ── lifecycle: renewal + eviction + TTL sweep ────────────────────────
   start() {
+    this._stopped = false;
     if (this._timer) return;
     // Duration is measured HERE, not inside refreshTick: the tick is async with
     // several awaits, so a tail assignment inside the body would stop the clock
@@ -1743,6 +1761,13 @@ export const repairPlaneMethods = {
   },
 
   stop() {
+    // Environment-Gated Disconnect (Orion eb617ade 3c): a stopped manager is
+    // marked stopped, and its cold-subscribe steer cycles end. They gate on
+    // mySubscriptions, which a stop does not empty, so their SUB_RETRY_MS
+    // timers kept running lookups and sending SUBs after closeUrgent().
+    this._stopped = true;
+    this._leaveHandoffAbort = true;                                    // a leave handoff still running ends with the manager
+    this._coldSteerGen?.clear?.();
     if (this._timer) { clearInterval(this._timer); this._timer = null; }
     this._verifyInflight?.clear?.();   // VW-2 note (Orion 867c3048): a verify settling after a standalone stop acts on nothing
     for (const h of this._burstTimers) clearTimeout(h);

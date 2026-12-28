@@ -92,6 +92,14 @@ const randomNonce = () => {
   const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 };
+// A ROUND ID CARRIES THE TIME ITS OFFER WAS MADE, on the offerer's own clock:
+// 32 hex of randomness, a dash, the millisecond in base 36. The offerer is the
+// only node that reads the time back, so no second clock is involved. A round id
+// without that suffix (an older build's, or one this node never issued) has no
+// time, and corrIssuedAt says so with null.
+const CORR_STAMP_RE = /^[0-9a-f]{32}-([0-9a-z]{1,11})$/;
+const newCorr = (now) => `${randomNonce()}${randomNonce()}-${Math.max(0, Math.floor(now)).toString(36)}`;
+export const corrIssuedAt = (corr) => { const m = CORR_STAMP_RE.exec(String(corr)); if (!m) return null; const t = parseInt(m[1], 36); return Number.isSafeInteger(t) ? t : null; };
 const cursorOf = (e) => `${e.publishTs}:${e.msgId}`;
 const sameTiming = (a, b) => !!a && !!b && a.version === b.version && a.A === b.A && a.E === b.E;
 
@@ -523,7 +531,7 @@ export const mergeMachineMethods = {
         this._mergeCloseCorr(role, corr);                       // superseded by a higher loserEpoch (HB-2: closed, not merely deleted)
       }
     }
-    const corr = randomNonce() + randomNonce();
+    const corr = newCorr(this._now());
     const timing = this._mergeTiming();
     role.sync.openMerges.set(corr, { winner: c.id, winnerEpoch: c.epoch | 0, loserEpoch: role.epoch | 0, state: 'offered', snapshot: null, manifest: null, lastCursorSent: null, offeredAt: this._now(), boundAt: 0, tB: 0, timing });
     const rec = role.sync.openMerges.get(corr);
@@ -712,6 +720,23 @@ export const mergeMachineMethods = {
     if (m && m.winner !== requester) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'requester' }); return; }
     if (!m) {
       if (role.merge?.closedCorrs?.has(corr)) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'closed-corr' }); return; }
+      // AGE, not memory (2026-12-24, #council: a pull 17 to 86 minutes late for a
+      // round this node had offered and timed out was taken as new once the id
+      // had left the 64-entry set above, and the node cut and gated for 194.5 s).
+      // An offer is open for MERGE_OFFER_TIMEOUT_MS and then closed by the sweep,
+      // so with NO record here a round id older than that can only be closed, or
+      // forgotten and expired: stale either way, however many rounds came since.
+      // One stamped ahead of this clock by more than the clock allowance is not
+      // an id this node could have issued now, and is refused the same way.
+      // An id with no time keeps the rule below (fence_merge_stale_round check 6).
+      const issuedAt = corrIssuedAt(corr);
+      if (issuedAt !== null) {
+        const ageMs = this._now() - issuedAt;
+        // >= : the sweep closes an offer AT the timeout (its test is >=), so an id of exactly that age is closed too
+        // (Aster 53673362). This bounds a round's age on THIS node's own clock, the offerer's. It is not proof that an
+        // offer is open, and a backward step of this clock can make a forgotten round look young.
+        if (ageMs >= MERGE_OFFER_TIMEOUT_MS || ageMs < -FUTURE_TOLERANCE_MS) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'closed-corr', by: 'age', ageMs, from: requester.slice(0, 10) }); return; }
+      }
       // No offer of ours: open the record only when the requester's claim wins
       // over L's own under the relation; anything else is stale.
       if (!this._mergeCapable || !role.isRoot || !this._rootClaim.wins(topicBig, { id: requester, epoch: winnerEpoch })) {
