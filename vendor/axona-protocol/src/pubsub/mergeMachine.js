@@ -690,10 +690,13 @@ export const mergeMachineMethods = {
   /** 3b step 5: the loser's merge-bearing SUB completed the round; the stager takes ROOT. */
   _stagePromote(role, p, corr) {
     const st = role.staging;
-    if (!st || st.corr !== corr) return;
-    role.staging = null;
+    if (!st || st.corr !== corr) return true;                           // not a staged round: nothing to promote
+    // 4.177.1 (Orion b29d1519, Aster 4f0c0e47): a REFUSED flip is reported and
+    // the staging record KEPT, so the caller withholds MERGE_CLOSED and a later
+    // merge-bearing SUB from L can complete the round.
     const flip = this._rootClaim._set(role, true, 'staging-complete');
-    if (!flip.committed) { this._log('warn', 'merge-stage-abandoned', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: 'flip-refused' }); return; }
+    if (!flip.committed) { this._log('warn', 'merge-stage-flip-refused', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8) }); return false; }
+    role.staging = null;
     // CB-2: one above every epoch this node knows AND the loser's.
     role.epoch = Math.max(role.epoch | 0, (p.loserEpoch | 0) + 1);
     this._upstream.delete(role.topicId);
@@ -701,6 +704,7 @@ export const mergeMachineMethods = {
     this._announceRoot(role.topicId);
     this._log('info', 'merge-stage-promoted', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), epoch: role.epoch, created: st.created });
     this._noteLoserSuccessor(role, p.loser);   // 6b: the loser served the whole pull (successorGate only)
+    return true;
   },
   _mergePull(topicBig, role, corr, cursor) {
     const p = role.sync.openPulls.get(corr);
@@ -1289,11 +1293,20 @@ export const mergeMachineMethods = {
     const via = Array.isArray(payload.via) && payload.via.length ? lc(payload.via[0]) : null;
     const match = lc(b.winner) === selfHex && (b.winnerEpoch | 0) === (role.epoch | 0) && (b.loserEpoch | 0) === (p.loserEpoch | 0) && b.hash === p.hash && subHex === p.loser && (via === null || via === selfHex);
     if (!match || !p.full) { this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: p.full ? 'block-mismatch' : 'short-ack', from: subHex.slice(0, 10) }); return false; }
+    // 4.177.1: MERGE_CLOSED TELLS L ITS EXPORT IS SAFE HERE AND L MAY LET GO. A
+    // staged W (3b) therefore takes the ROOT FIRST. Before this, the close was
+    // routed and the promotion came after it; a refused promotion only logged,
+    // and L let its export go while neither node was root. The epoch the round
+    // was validated at is captured before promotion, which raises role.epoch:
+    // L checks the close against the epoch it handed over to. A refused flip
+    // WITHHOLDS the close: the pull record, its pins and role.staging stay, L's
+    // completion stays open, and L's next merge-bearing SUB tries again.
+    const closedEpoch = role.epoch | 0;
+    if (!this._stagePromote(role, p, corr)) { this._log('warn', 'merge-complete-withheld', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: 'flip-refused' }); return false; }   // 3b: true at once unless this round was staged
     this._mergeReleasePins(role, p, 'completed');                 // pinned entries become ordinary custody
     role.sync.openPulls.delete(corr);
-    this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
+    this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: closedEpoch });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
-    this._stagePromote(role, p, corr);   // 3b: no-op unless this round was staged
     return true;
   },
   _onMergeClosed(payload, meta) {
