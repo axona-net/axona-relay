@@ -527,14 +527,65 @@ export class CompositeTransport extends Transport {
   async start(localNodeId) {
     if (localNodeId !== undefined) this._localNodeId = localNodeId;
     if (this._started) return;
+    // A composite whose last stop() left a sub running is neither started nor
+    // stopped. Starting it would hand the kernel a transport with a sub in an
+    // unknown state; the caller retries stop() first.
+    if (this.closureIncomplete) throw new Error('CompositeTransport.start: closure incomplete; a sub-transport has not stopped');
     for (const t of this._subs) await t.start(this._localNodeId);
     this._started = true;
   }
 
+  /**
+   * True from a stop() that could not stop every sub-transport until a later
+   * stop() does. While true the composite routes nothing and refuses start().
+   */
+  get closureIncomplete() { return !!(this._stopPending && this._stopPending.size > 0); }
+
+  /**
+   * Stop every sub-transport. EVERY sub is attempted even when one throws
+   * (Aster d1fb2fad: before this a throwing sub ended the loop, the subs after
+   * it stayed up, and the composite still read started). The first error is
+   * rethrown after the pass. A sub that failed is RETAINED and is the only
+   * thing a later stop() attempts, so a retry reports failure for as long as
+   * the failure lasts and success only once the remaining stops succeed. A
+   * stop() on a fully stopped composite is a no-op.
+   */
   async stop() {
-    if (!this._started) return;
-    for (const t of this._subs) await t.stop();
-    this._started = false;
+    // OVERLAPPING CALLS SHARE ONE PASS (Aster c9924a53). Two concurrent stops
+    // used to walk the subs separately: each sub was stopped twice and the
+    // second caller read a pending set the first had already cleared. Every
+    // caller that arrives during a pass awaits that pass and gets its outcome.
+    if (this._stopInflight) return this._stopInflight;
+    if (this._started) {
+      this._started = false;                       // unavailable from the first instant of shutdown
+      this._stopPending = new Set(this._subs);
+    } else if (!this.closureIncomplete) {
+      return;
+    }
+    // THE SHARED PROMISE EXISTS BEFORE ANY SUB IS INVOKED (Aster 2a536e8a). An
+    // async function runs synchronously up to its first await, so calling the
+    // pass body directly reached the first sub's stop() before _stopInflight
+    // was assigned below: a sub that called composite.stop() from inside its
+    // own stop() found no pass in flight and started a second one. The body is
+    // therefore scheduled a microtask later; the state changes above stay
+    // immediate, and the assignment below happens in this same turn.
+    const pass = Promise.resolve().then(async () => {
+      // "Did anything fail" is tracked APART from the thrown value: a sub may
+      // reject with null or undefined, and a sentinel of null read that as no
+      // failure, ending the pass without a throw over an incomplete closure.
+      let failed = false, first;
+      for (const t of [...this._stopPending]) {
+        try { await t.stop(); this._stopPending.delete(t); }
+        catch (e) { if (!failed) { failed = true; first = e; } }
+      }
+      if (this._stopPending.size === 0) this._stopPending = null;
+      if (failed) {
+        throw (first instanceof Error) ? first
+          : new Error(`CompositeTransport.stop: a sub-transport did not stop (rejected with ${first === undefined ? 'undefined' : String(first)})`);
+      }
+    });
+    this._stopInflight = pass;
+    try { await pass; } finally { if (this._stopInflight === pass) this._stopInflight = null; }
   }
 
   getLocalNodeId() { return this._localNodeId; }
@@ -548,6 +599,7 @@ export class CompositeTransport extends Transport {
   // single-peer BridgeTransport) and fall back to isConnected.
 
   _routeFor(nodeId) {
+    if (this.closureIncomplete) return null;       // shutting down with a sub still up: route nothing
     for (const t of this._subs) {
       // Socket-is-bootstrap v0.5: a superseded route is never routable again.
       if (this._isSuperseded(t, nodeId)) continue;

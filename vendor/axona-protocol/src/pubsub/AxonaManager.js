@@ -716,11 +716,25 @@ export class AxonaManager {
   }
   // 4.149.0: wrap a frame handler so arrivals are counted by type. With the
   // tally off this returns the handler itself: the registration is unchanged.
+  // EVERY routed pub/sub handler is registered through here (wireHandlers.js
+  // _registerHandlers), which makes it the one door a stopped manager can shut.
+  //
+  // A STOPPED MANAGER SERVES NOTHING (council 38ca83aa; Orion caefd7bb). stop()
+  // set _stopped and cleared the timers; the handlers stayed registered and none
+  // read the flag. After a bare stop() with the transport still up, a node went
+  // on seating subscribers and stamping publishes while it renewed, verified
+  // and replicated nothing. Now a stopped manager's handlers return undefined:
+  // the frame is not consumed and nothing is done with it. start() clears the
+  // flag and they serve again. leave() and closeUrgent() stop the transport and
+  // were never exposed.
   _countIn(type, fn) {
     const t = this._typeTally;
-    if (!t) return fn;
     const k = String(type).slice(0, 40);
-    return (...a) => { try { if (t.in.has(k) || t.in.size < 64) t.in.set(k, (t.in.get(k) || 0) + 1); } catch { /* diagnostic only */ } return fn(...a); };
+    return (...a) => {
+      if (this._stopped) return undefined;
+      if (t) { try { if (t.in.has(k) || t.in.size < 64) t.in.set(k, (t.in.get(k) || 0) + 1); } catch { /* diagnostic only */ } }
+      return fn(...a);
+    };
   }
   // Pop a dead waypoint and keep routing. When the via chain empties, _send
   // falls through to the TOPIC ID — that is deliberate and load-bearing: it is

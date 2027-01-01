@@ -1007,6 +1007,15 @@ export class AxonaPeer extends DHT {
       });
     }
 
+    // A RESTART BRINGS THE MANAGER BACK. stop() retires it; since 337b3f1 a
+    // retired manager refuses every routed frame, so a peer restarted with
+    // start() alone could publish and never receive (found by scenario D of
+    // smoke_interloper_convergence: a fresh subscription replayed nothing).
+    if (this._managerRetiredByStop && this._axonaManager) {
+      const was = this._managerRetiredByStop;
+      this._managerRetiredByStop = null;
+      try { if (was.ticking) this._axonaManager.start?.(); else this._axonaManager._stopped = false; } catch { /* */ }
+    }
     this._started = true;
     this._halted = false;
 
@@ -1730,7 +1739,69 @@ export class AxonaPeer extends DHT {
     try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
   }
 
+  /**
+   * Stop this peer. Retires the pub/sub manager, halts local timers, and STOPS
+   * THE TRANSPORT: a stopped peer is not a neighbour.
+   *
+   * Through 4.177.1 stop() left the transport open, so the node stayed
+   * connected at its own position while serving nothing it should (it kept
+   * seating subscribers from routed frames: fence_stopped_manager_serves).
+   * Closing the handlers alone made that worse: measured on 337b3f1, a newcomer
+   * root stopped this way left NO root for 420 s and a fresh publish reached 0
+   * of 3 readers, because SUB and PUB still terminated at the dead node and
+   * were dropped. With the transport stopped the same scene stands a root in
+   * 6.4 s (council d95c5bd6; Orion d9bde17a chose this form). join() brings the
+   * transport up again on a restart.
+   *
+   * Returns { closed, closeError? }. A transport that will not stop is not
+   * thrown (a bare stop() has always been safe to call while shutting down);
+   * it is REPORTED, remembered, and tried again by the next stop() or
+   * closeUrgent(), so a failed close is never read as a clean one.
+   *
+   * @returns {Promise<{closed: boolean, closeError?: string}>}
+   */
   async stop() {
+    await this._stopCore();
+    return this._stopTransport();
+  }
+
+  /**
+   * Record, ONCE, that teardown is retiring the manager and whether it was
+   * ticking, so start() can bring it back as it was. Called before the FIRST
+   * thing that stops the manager on either path: closeUrgent() stops it before
+   * _stopCore() runs, and a record taken afterwards read a ticking manager as
+   * one with no timer (Aster c9924a53).
+   */
+  _noteManagerRetired() {
+    const am = this._axonaManager;
+    if (!am || this._managerRetiredByStop) return;
+    this._managerRetiredByStop = { ticking: !!am._timer };
+  }
+
+  /** Stop the transport and report it. One place, so stop() and closeUrgent() cannot disagree. */
+  async _stopTransport() {
+    const transport = this._transport ?? this._node?.transport;
+    try { await transport?.stop?.(); }
+    catch (e) {
+      // ANY rejection is a failed close, whatever was thrown (a sub may reject
+      // with null). The text is for the report; the verdict does not read it.
+      const text = (e && typeof e.message === 'string' && e.message) ? e.message : `transport stop rejected with ${e === undefined ? 'undefined' : String(e)}`;
+      return { closed: false, closeError: text };
+    }
+    // A transport that says its closure is incomplete has not closed, even if
+    // this stop() call returned.
+    if (transport?.closureIncomplete === true) return { closed: false, closeError: 'transport closure incomplete' };
+    return { closed: true };
+  }
+
+  /**
+   * Everything stop() does EXCEPT the transport. Internal to teardown: urgent
+   * close calls this and then stops the transport itself so it can carry the
+   * result in its own report. Not an option of stop(): a caller that could ask
+   * stop() to keep the transport could recreate the open-transport failure
+   * (Aster d1fb2fad).
+   */
+  async _stopCore() {
     if (!this._started) return;
     this._clearGracePending();
     this._settleWalksPending();
@@ -1759,6 +1830,10 @@ export class AxonaPeer extends DHT {
     // must not keep ticking, retrying pendings, or verifying roots (see the
     // matching teardown in leave() step 2c for the field incident).
     if (this._axonaManager) {
+      // Remembered for start(): a manager this stop() retired is the one a
+      // restart must bring back, ticking only if it was ticking (the sim/engine
+      // path injects a manager it drives by hand, with no timer).
+      this._noteManagerRetired();
       try { this._axonaManager.stop?.(); } catch { /* */ }
       try { this._axonaManager._pendingPub?.clear?.(); } catch { /* */ }
       try { this._axonaManager._durability?.clear?.(); } catch { /* */ }
@@ -3545,12 +3620,12 @@ export class AxonaPeer extends DHT {
     }
     // stop() returns early on a peer that never finished start(). The manager
     // and the local timers are retired here regardless (Orion eb617ade 3d).
+    this._noteManagerRetired();                    // before the manager is stopped, on this path too
     try { am?.stop?.(); } catch { /* ending */ }
     this._haltLocalTimers();
-    try { await this.stop(); } catch { /* ending */ }
-    const t = this._transport ?? this._node?.transport;
-    let closed = true, closeError = null;
-    try { await t?.stop?.(); } catch (e) { closed = false; closeError = String(e?.message || e); }
+    try { await this._stopCore(); } catch { /* ending */ }
+    const stopped = await this._stopTransport();
+    const closed = stopped.closed, closeError = stopped.closeError ?? null;
     return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, closed, ...(closed ? {} : { closeError }), elapsedMs: Date.now() - startedAt };
   }
 
